@@ -287,6 +287,35 @@ let menuHeaderTrailingInset: CGFloat = 14
 let menuHeaderHeight: CGFloat = 30
 /// 标题字号：与系统菜单栏/状态栏同量级（13pt），不再放大。
 let menuHeaderFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
+/// 标题行里 logo 与标题文字之间的间距（layout 与 draw 共用）。
+let menuHeaderLogoTitleGap: CGFloat = 6
+/// 标题文字与 VPN 状态圆点之间的间距。
+let menuHeaderVpnDotGap: CGFloat = 6
+/// VPN 状态圆点直径。
+let menuHeaderVpnDotSize: CGFloat = 8
+
+/// VPN 状态（联动本机 mihomo 内核）：标题行里的小圆点颜色。
+enum VpnStatus: String {
+    case off      // 灰：未打开 VPN
+    case running  // 绿：正常运行中
+    case failed   // 红：运行失败
+
+    var dotColor: NSColor {
+        switch self {
+        case .running: return .systemGreen
+        case .failed:  return .systemRed
+        case .off:     return .systemGray
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .running: return "VPN 运行中"
+        case .failed:  return "VPN 运行失败"
+        case .off:     return "VPN 未打开"
+        }
+    }
+}
 
 /// 活动监视器路径（系统固定位置）。
 let activityMonitorPath = "/System/Applications/Utilities/Activity Monitor.app"
@@ -302,9 +331,11 @@ func menuContentWidth(nameW: CGFloat) -> CGFloat {
 final class MenuHeaderView: NSView {
     private let titleLabel = NSTextField(labelWithString: "NetSpeed")
     private let closeButton = ExitPillButton()
+    private let vpnStatus: VpnStatus
     private let onClose: () -> Void
 
-    init(contentWidth: CGFloat, onClose: @escaping () -> Void) {
+    init(contentWidth: CGFloat, vpnStatus: VpnStatus, onClose: @escaping () -> Void) {
+        self.vpnStatus = vpnStatus
         self.onClose = onClose
         super.init(frame: NSRect(x: 0, y: 0,
                                  width: contentWidth + menuHeaderLeadingInset + menuHeaderTrailingInset,
@@ -322,6 +353,9 @@ final class MenuHeaderView: NSView {
         closeButton.action = #selector(closeTapped)
         closeButton.toolTip = "退出 NetSpeed"
         addSubview(closeButton)
+
+        // 整个标题行悬停提示 VPN 状态（圆点本身不单独占控件）
+        toolTip = vpnStatus.label
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
@@ -331,7 +365,7 @@ final class MenuHeaderView: NSView {
         let h = bounds.height
         let buttonH: CGFloat = 18
         let buttonW: CGFloat = 44
-        let gapLogoTitle: CGFloat = 6
+        let gapLogoTitle = menuHeaderLogoTitleGap
 
         closeButton.frame = NSRect(x: bounds.width - menuHeaderTrailingInset - buttonW,
                                    y: (h - buttonH) / 2,
@@ -356,6 +390,16 @@ final class MenuHeaderView: NSView {
         // 浅色外观下就看不见了。这里按绘制时的外观把它染成 labelColor。
         Self.tintedTemplate(logo, color: .labelColor)
             .draw(in: logoRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+
+        // VPN 状态圆点：紧跟在标题文字右侧，颜色区分 运行中 / 失败 / 未打开
+        let textW = (titleLabel.stringValue as NSString)
+            .size(withAttributes: [.font: menuHeaderFont]).width
+        let dotX = menuHeaderLeadingInset + menuLogoSize + menuHeaderLogoTitleGap + textW + menuHeaderVpnDotGap
+        let dotRect = NSRect(x: dotX,
+                             y: (bounds.height - menuHeaderVpnDotSize) / 2,
+                             width: menuHeaderVpnDotSize, height: menuHeaderVpnDotSize)
+        vpnStatus.dotColor.setFill()
+        NSBezierPath(ovalIn: dotRect).fill()
     }
 
     /// 把单色图染成指定颜色。logo 是单色形状，所以不需要单独的深色资源。
@@ -693,6 +737,77 @@ private func inkBounds(_ rep: NSBitmapImageRep) -> CGRect {
 
 // MARK: - 应用逻辑：状态栏 + 2 秒定时刷新 + Top10 进程流量菜单
 
+// MARK: - VPN 状态探测（联动本机 mihomo 内核）
+
+/// 只读探测，不改动 VPN 任何状态；在后台线程调用，不阻塞菜单刷新。
+///
+/// 判定规则（与 `vpn status` 一致的口径）：
+/// 1. 内核控制 API（127.0.0.1:9090）不可达：
+///    - 还有 mihomo 进程 → `.failed`（红了，内核在跑但接口死了）
+///    - 没有 mihomo 进程 → `.off`（灰，没开 VPN）
+/// 2. API 可达 → 经本地代理端口（127.0.0.1:7890）做一次连通性探测：
+///    - 返回 204 → `.running`（绿）
+///    - 否则 → `.failed`（红，内核在跑但出不去）
+enum VpnProbe {
+    static let apiVersionURL = URL(string: "http://127.0.0.1:9090/version")!
+    static let connectivityURL = URL(string: "https://www.google.com/generate_204")!
+    static let proxyHost = "127.0.0.1"
+    static let proxyPort = 7890
+    static let mihomoPath = "/Library/PrivilegedHelperTools/mihomo"
+
+    static func detect() -> VpnStatus {
+        guard let apiCode = statusCode(apiVersionURL, proxyPort: nil, timeout: 0.8), apiCode == 200 else {
+            // API 不通：区分「没开」和「开了但挂了」
+            return coreProcessRunning() ? .failed : .off
+        }
+        // 内核活着 → 经代理端口验一下能不能真的出网
+        let code = statusCode(connectivityURL, proxyPort: proxyPort, timeout: 4)
+        return code == 204 ? .running : .failed
+    }
+
+    /// 发起一次 GET 并返回 HTTP 状态码；超时/连接失败返回 nil。
+    /// - Parameter proxyPort: 非 nil 时显式经该本地代理端口访问（不管系统代理开没开）
+    private static func statusCode(_ url: URL, proxyPort: Int?, timeout: TimeInterval) -> Int? {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = timeout
+        config.waitsForConnectivity = false
+        if let port = proxyPort {
+            config.connectionProxyDictionary = [
+                "HTTPEnable": 1,
+                "HTTPProxy": proxyHost,
+                "HTTPPort": port,
+                "HTTPSEnable": 1,
+                "HTTPSProxy": proxyHost,
+                "HTTPSPort": port,
+            ]
+        }
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        let sem = DispatchSemaphore(value: 0)
+        var code: Int?
+        session.dataTask(with: url) { _, response, _ in
+            code = (response as? HTTPURLResponse)?.statusCode
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + timeout + 0.5)
+        return code
+    }
+
+    /// mihomo 内核进程是否在跑（用 pgrep 匹配启动命令里的内核路径）。
+    private static func coreProcessRunning() -> Bool {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        task.arguments = ["-f", "^" + mihomoPath]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        do { try task.run() } catch { return false }
+        task.waitUntilExit()
+        return task.terminationStatus == 0
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let refreshInterval: TimeInterval = 2
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -737,6 +852,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var isMenuOpen = false          // 菜单是否处于打开状态（打开期间才需要实时重填）
     private var lastMenuSignature = ""      // 上次渲染的 Top10 内容签名：数据没变就不重填，避免闪烁
+
+    // VPN 状态：标题行小圆点。后台探测，不阻塞主线程
+    private var vpnStatus: VpnStatus = .off
+    private var isProbingVpn = false
     // 进程名列宽：菜单【打开瞬间】按当时最宽进程名测一次并钉住，打开期间所有重填沿用它，
     // 之后 Top10 数据再怎么变，菜单宽度都恒定（速度列本就按最坏情况恒定预留）。
     private var pinnedNameW: CGFloat = 0
@@ -813,6 +932,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         isMenuOpen = true
+        probeVpn()   // 打开瞬间再探一次，尽量不让圆点显示旧状态
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -824,6 +944,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .map { "\($0.name)|\(formatSpeed($0.down))|\(formatSpeed($0.up))" }
             .joined(separator: "\n")
             + "\nPWR|\(formatWatts(systemPowerW))|\(formatWatts(adapterPowerW))|\(formatWatts(batteryPowerW))"
+            + "\nVPN|\(vpnStatus.rawValue)"
     }
 
     /// 菜单打开中 → 直接重填当前打开的菜单，Top10 与状态栏同步实时刷新。
@@ -848,7 +969,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         /// 标题行（NetSpeed + 关闭按钮）。宽度 = 内容区 + 两侧内边距，
         /// 与菜单宽度一致，按钮因此贴在最右缘。
         func headerItem(width: CGFloat) -> NSMenuItem {
-            let view = MenuHeaderView(contentWidth: width) { NSApp.terminate(nil) }
+            let view = MenuHeaderView(contentWidth: width, vpnStatus: vpnStatus) { NSApp.terminate(nil) }
             let it = NSMenuItem()
             it.view = view
             it.isEnabled = false
@@ -972,6 +1093,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // 进程流量 Top10（后台跑 nettop，不阻塞主线程）
         sampleProcesses()
+
+        // VPN 状态（后台探测，不阻塞主线程）
+        probeVpn()
+    }
+
+    // MARK: VPN 状态
+
+    private func probeVpn() {
+        guard !isProbingVpn else { return }
+        isProbingVpn = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let status = VpnProbe.detect()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isProbingVpn = false
+                guard status != self.vpnStatus else { return }
+                self.vpnStatus = status
+                self.refillOpenMenu()   // 状态变了才重填（签名含 VPN 状态），避免闪烁
+            }
+        }
     }
 
     // MARK: 功耗采样
