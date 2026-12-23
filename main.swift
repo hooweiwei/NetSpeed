@@ -336,11 +336,12 @@ func menuContentWidth(nameW: CGFloat) -> CGFloat {
 
 /// 标题行视图：logo + NetSpeed，右侧「退出」胶囊按钮。
 /// 这是菜单里唯一的自定义视图——原生菜单项无法把控件贴到最右缘。
-final class MenuHeaderView: NSView {
+final class MenuHeaderView: NSView, NSViewToolTipOwner {
     private let titleLabel = NSTextField(labelWithString: "NetSpeed")
     private let closeButton = ExitPillButton()
     private let vpnStatus: VpnStatus
     private let onClose: () -> Void
+    private var vpnPillTipTag: NSView.ToolTipTag?
 
     init(contentWidth: CGFloat, vpnStatus: VpnStatus, onClose: @escaping () -> Void) {
         self.vpnStatus = vpnStatus
@@ -361,9 +362,6 @@ final class MenuHeaderView: NSView {
         closeButton.action = #selector(closeTapped)
         closeButton.toolTip = "退出 NetSpeed"
         addSubview(closeButton)
-
-        // 整个标题行悬停提示 VPN 状态（圆点本身不单独占控件）
-        toolTip = vpnStatus.label
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
@@ -386,6 +384,39 @@ final class MenuHeaderView: NSView {
                                   y: (h - titleH) / 2,
                                   width: max(0, closeButton.frame.minX - 8 - titleX),
                                   height: titleH)
+
+        // VPN 胶囊单独挂 tooltip：只有鼠标落在胶囊上才提示，整行不提示
+        if let tag = vpnPillTipTag {
+            removeToolTip(tag)
+            vpnPillTipTag = nil
+        }
+        if let pill = vpnPillRect() {
+            vpnPillTipTag = addToolTip(pill, owner: self, userData: nil)
+        }
+    }
+
+    /// VPN 胶囊矩形（view 坐标）；未打开时不显示胶囊 → nil。
+    private func vpnPillRect() -> NSRect? {
+        guard vpnStatus != .off else { return nil }
+        let titleW = (titleLabel.stringValue as NSString)
+            .size(withAttributes: [.font: menuHeaderFont]).width
+        let labelW = ("VPN" as NSString)
+            .size(withAttributes: [.font: menuHeaderVpnPillFont]).width
+        let pillW = menuHeaderVpnPillPadding * 2 + labelW
+            + menuHeaderVpnPillDotGap + menuHeaderVpnPillDotSize
+        let pillX = menuHeaderLeadingInset + menuLogoSize + menuHeaderLogoTitleGap
+            + titleW + menuHeaderVpnDotGap
+        return NSRect(x: pillX,
+                      y: (bounds.height - menuHeaderVpnPillHeight) / 2,
+                      width: pillW, height: menuHeaderVpnPillHeight)
+    }
+
+    /// 胶囊 tooltip 文案（仅鼠标在胶囊上时由系统调用）。
+    func view(_ view: NSView,
+              stringForToolTip tag: NSView.ToolTipTag,
+              point: NSPoint,
+              userData data: UnsafeMutableRawPointer?) -> String {
+        vpnStatus.label
     }
 
     /// logo 画在标题左侧（自己绘制，避免 NSImageView 对 SVG 的处理差异）。
@@ -400,22 +431,13 @@ final class MenuHeaderView: NSView {
             .draw(in: logoRect, from: .zero, operation: .sourceOver, fraction: 1.0)
 
         // VPN 胶囊：标题文字右侧的「VPN ●」，未打开时不展示
-        guard vpnStatus != .off else { return }
-        let titleW = (titleLabel.stringValue as NSString)
-            .size(withAttributes: [.font: menuHeaderFont]).width
+        guard let pillRect = vpnPillRect() else { return }
         let label = "VPN" as NSString
         let labelAttrs: [NSAttributedString.Key: Any] = [
             .font: menuHeaderVpnPillFont,
             .foregroundColor: NSColor.secondaryLabelColor,
         ]
         let labelSize = label.size(withAttributes: labelAttrs)
-        let pillW = menuHeaderVpnPillPadding * 2 + labelSize.width
-            + menuHeaderVpnPillDotGap + menuHeaderVpnPillDotSize
-        let pillX = menuHeaderLeadingInset + menuLogoSize + menuHeaderLogoTitleGap
-            + titleW + menuHeaderVpnDotGap
-        let pillRect = NSRect(x: pillX,
-                              y: (bounds.height - menuHeaderVpnPillHeight) / 2,
-                              width: pillW, height: menuHeaderVpnPillHeight)
         let pill = NSBezierPath(roundedRect: pillRect,
                                 xRadius: menuHeaderVpnPillHeight / 2,
                                 yRadius: menuHeaderVpnPillHeight / 2)
