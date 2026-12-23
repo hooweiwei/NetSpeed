@@ -323,6 +323,15 @@ enum VpnStatus: String {
         case .off:     return "VPN 未打开"
         }
     }
+
+    /// 开关胶囊的悬停提示（说明点击后会做什么）
+    var switchToolTip: String {
+        switch self {
+        case .running: return "VPN 运行中 · 点击关闭"
+        case .failed:  return "VPN 运行失败 · 点击重启"
+        case .off:     return "VPN 未打开 · 点击开启"
+        }
+    }
 }
 
 /// 活动监视器路径（系统固定位置）。
@@ -336,16 +345,105 @@ func menuContentWidth(nameW: CGFloat) -> CGFloat {
 
 /// 标题行视图：logo + NetSpeed，右侧「退出」胶囊按钮。
 /// 这是菜单里唯一的自定义视图——原生菜单项无法把控件贴到最右缘。
-final class MenuHeaderView: NSView, NSViewToolTipOwner {
+/// VPN 开关胶囊：文字「VPN」+ 状态圆点，点击切换 VPN 开/关。
+/// 三种状态：绿 = 运行中、红 = 运行失败、灰 = 未打开。
+final class VpnSwitchButton: NSButton {
+    var status: VpnStatus = .off {
+        didSet {
+            toolTip = status.switchToolTip
+            needsDisplay = true
+        }
+    }
+    var onClick: (() -> Void)?
+    private var hovered = false
+    private var pressed = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        isBordered = false
+        title = ""
+        target = self
+        action = #selector(tapped)
+        toolTip = status.switchToolTip
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: bounds,
+                                       options: [.mouseEnteredAndExited, .activeAlways],
+                                       owner: self, userInfo: nil))
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovered = false; pressed = false; needsDisplay = true }
+    override func mouseDown(with event: NSEvent) {
+        pressed = true; needsDisplay = true
+        super.mouseDown(with: event)          // 交给 NSButton 处理点击与 action
+        pressed = false; needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let radius = bounds.height / 2
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                                xRadius: radius, yRadius: radius)
+        // 胶囊底色 + 细描边：用 labelColor 的低透明度，深浅色外观自动跟随
+        let fillAlpha: CGFloat = pressed ? 0.20 : (hovered ? 0.14 : 0.08)
+        NSColor.labelColor.withAlphaComponent(fillAlpha).setFill()
+        path.fill()
+        NSColor.labelColor.withAlphaComponent(hovered ? 0.32 : 0.18).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+
+        // 「VPN」文字垂直居中
+        let label = "VPN" as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: menuHeaderVpnPillFont,
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]
+        let labelSize = label.size(withAttributes: attrs)
+        label.draw(at: NSPoint(x: menuHeaderVpnPillPadding,
+                               y: (bounds.height - labelSize.height) / 2),
+                   withAttributes: attrs)
+
+        // 状态圆点：绿 = 运行中，红 = 运行失败，灰 = 未打开
+        let dotRect = NSRect(x: menuHeaderVpnPillPadding + labelSize.width + menuHeaderVpnPillDotGap,
+                             y: (bounds.height - menuHeaderVpnPillDotSize) / 2,
+                             width: menuHeaderVpnPillDotSize,
+                             height: menuHeaderVpnPillDotSize)
+        status.dotColor.setFill()
+        NSBezierPath(ovalIn: dotRect).fill()
+    }
+
+    @objc private func tapped() { onClick?() }
+
+    /// 胶囊尺寸：左右内边距 + 「VPN」文字 + 间距 + 圆点。
+    static func pillSize() -> NSSize {
+        let labelW = ("VPN" as NSString)
+            .size(withAttributes: [.font: menuHeaderVpnPillFont]).width
+        let w = menuHeaderVpnPillPadding * 2 + labelW
+            + menuHeaderVpnPillDotGap + menuHeaderVpnPillDotSize
+        return NSSize(width: w, height: menuHeaderVpnPillHeight)
+    }
+}
+
+/// 标题行视图：logo + NetSpeed + VPN 开关胶囊，右侧「退出」胶囊按钮。
+/// 这是菜单里唯一的自定义视图——原生菜单项无法把控件贴到最右缘。
+final class MenuHeaderView: NSView {
     private let titleLabel = NSTextField(labelWithString: "NetSpeed")
     private let closeButton = ExitPillButton()
-    private let vpnStatus: VpnStatus
+    private let vpnSwitch = VpnSwitchButton()
     private let onClose: () -> Void
-    private var vpnPillTipTag: NSView.ToolTipTag?
+    private let onToggleVpn: () -> Void
 
-    init(contentWidth: CGFloat, vpnStatus: VpnStatus, onClose: @escaping () -> Void) {
-        self.vpnStatus = vpnStatus
+    init(contentWidth: CGFloat,
+         vpnStatus: VpnStatus,
+         onClose: @escaping () -> Void,
+         onToggleVpn: @escaping () -> Void) {
         self.onClose = onClose
+        self.onToggleVpn = onToggleVpn
         super.init(frame: NSRect(x: 0, y: 0,
                                  width: contentWidth + menuHeaderLeadingInset + menuHeaderTrailingInset,
                                  height: menuHeaderHeight))
@@ -356,6 +454,11 @@ final class MenuHeaderView: NSView, NSViewToolTipOwner {
         titleLabel.textColor = .labelColor
         titleLabel.lineBreakMode = .byTruncatingTail
         addSubview(titleLabel)
+
+        // VPN 开关胶囊：点击切换开/关
+        vpnSwitch.status = vpnStatus
+        vpnSwitch.onClick = { [weak self] in self?.onToggleVpn() }
+        addSubview(vpnSwitch)
 
         // 退出按钮：文字「退出」+ 胶囊外框，灰色字体，悬停高亮
         closeButton.target = self
@@ -380,43 +483,21 @@ final class MenuHeaderView: NSView, NSViewToolTipOwner {
         // logo 与标题整体靠左：logo 紧贴菜单左内边距（menuHeaderLeadingInset = 0）
         let titleX = menuHeaderLeadingInset + menuLogoSize + gapLogoTitle
         let titleH: CGFloat = 17
-        titleLabel.frame = NSRect(x: titleX,
-                                  y: (h - titleH) / 2,
-                                  width: max(0, closeButton.frame.minX - 8 - titleX),
-                                  height: titleH)
-
-        // VPN 胶囊单独挂 tooltip：只有鼠标落在胶囊上才提示，整行不提示
-        if let tag = vpnPillTipTag {
-            removeToolTip(tag)
-            vpnPillTipTag = nil
-        }
-        if let pill = vpnPillRect() {
-            vpnPillTipTag = addToolTip(pill, owner: self, userData: nil)
-        }
-    }
-
-    /// VPN 胶囊矩形（view 坐标）；未打开时不显示胶囊 → nil。
-    private func vpnPillRect() -> NSRect? {
-        guard vpnStatus != .off else { return nil }
+        // 标题标签只占文字本身的宽度：否则它会盖住右侧的 VPN 胶囊，点击会被标签吃掉
         let titleW = (titleLabel.stringValue as NSString)
             .size(withAttributes: [.font: menuHeaderFont]).width
-        let labelW = ("VPN" as NSString)
-            .size(withAttributes: [.font: menuHeaderVpnPillFont]).width
-        let pillW = menuHeaderVpnPillPadding * 2 + labelW
-            + menuHeaderVpnPillDotGap + menuHeaderVpnPillDotSize
-        let pillX = menuHeaderLeadingInset + menuLogoSize + menuHeaderLogoTitleGap
-            + titleW + menuHeaderVpnDotGap
-        return NSRect(x: pillX,
-                      y: (bounds.height - menuHeaderVpnPillHeight) / 2,
-                      width: pillW, height: menuHeaderVpnPillHeight)
-    }
+        // NSTextField 的 cell 自带约 2pt 内边距，宽度要多给一点，否则文字会被截断成「NetSpe…」
+        titleLabel.frame = NSRect(x: titleX,
+                                  y: (h - titleH) / 2,
+                                  width: min(ceil(titleW) + 5, max(0, closeButton.frame.minX - 8 - titleX)),
+                                  height: titleH)
 
-    /// 胶囊 tooltip 文案（仅鼠标在胶囊上时由系统调用）。
-    func view(_ view: NSView,
-              stringForToolTip tag: NSView.ToolTipTag,
-              point: NSPoint,
-              userData data: UnsafeMutableRawPointer?) -> String {
-        vpnStatus.label
+        // VPN 开关胶囊：紧跟在标题文字右侧
+        let pillSize = VpnSwitchButton.pillSize()
+        let pillX = titleX + titleW + menuHeaderVpnDotGap
+        vpnSwitch.frame = NSRect(x: pillX,
+                                 y: (h - pillSize.height) / 2,
+                                 width: pillSize.width, height: pillSize.height)
     }
 
     /// logo 画在标题左侧（自己绘制，避免 NSImageView 对 SVG 的处理差异）。
@@ -429,36 +510,6 @@ final class MenuHeaderView: NSView, NSViewToolTipOwner {
         // 浅色外观下就看不见了。这里按绘制时的外观把它染成 labelColor。
         Self.tintedTemplate(logo, color: .labelColor)
             .draw(in: logoRect, from: .zero, operation: .sourceOver, fraction: 1.0)
-
-        // VPN 胶囊：标题文字右侧的「VPN ●」，未打开时不展示
-        guard let pillRect = vpnPillRect() else { return }
-        let label = "VPN" as NSString
-        let labelAttrs: [NSAttributedString.Key: Any] = [
-            .font: menuHeaderVpnPillFont,
-            .foregroundColor: NSColor.secondaryLabelColor,
-        ]
-        let labelSize = label.size(withAttributes: labelAttrs)
-        let pill = NSBezierPath(roundedRect: pillRect,
-                                xRadius: menuHeaderVpnPillHeight / 2,
-                                yRadius: menuHeaderVpnPillHeight / 2)
-        // 胶囊底色 + 细描边（用 labelColor 的低透明度，深浅色外观自动跟随）
-        NSColor.labelColor.withAlphaComponent(0.08).setFill()
-        pill.fill()
-        NSColor.labelColor.withAlphaComponent(0.18).setStroke()
-        pill.lineWidth = 1
-        pill.stroke()
-
-        // 「VPN」文字垂直居中
-        label.draw(at: NSPoint(x: pillRect.minX + menuHeaderVpnPillPadding,
-                               y: pillRect.midY - labelSize.height / 2),
-                   withAttributes: labelAttrs)
-
-        // 状态圆点：绿 = 运行中，红 = 运行失败
-        let dotRect = NSRect(x: pillRect.minX + menuHeaderVpnPillPadding + labelSize.width + menuHeaderVpnPillDotGap,
-                             y: pillRect.midY - menuHeaderVpnPillDotSize / 2,
-                             width: menuHeaderVpnPillDotSize, height: menuHeaderVpnPillDotSize)
-        vpnStatus.dotColor.setFill()
-        NSBezierPath(ovalIn: dotRect).fill()
     }
 
     /// 把单色图染成指定颜色。logo 是单色形状，所以不需要单独的深色资源。
@@ -915,6 +966,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // VPN 状态：标题行小圆点。后台探测，不阻塞主线程
     private var vpnStatus: VpnStatus = .off
     private var isProbingVpn = false
+    private var isTogglingVpn = false
     // 进程名列宽：菜单【打开瞬间】按当时最宽进程名测一次并钉住，打开期间所有重填沿用它，
     // 之后 Top10 数据再怎么变，菜单宽度都恒定（速度列本就按最坏情况恒定预留）。
     private var pinnedNameW: CGFloat = 0
@@ -1028,7 +1080,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         /// 标题行（NetSpeed + 关闭按钮）。宽度 = 内容区 + 两侧内边距，
         /// 与菜单宽度一致，按钮因此贴在最右缘。
         func headerItem(width: CGFloat) -> NSMenuItem {
-            let view = MenuHeaderView(contentWidth: width, vpnStatus: vpnStatus) { NSApp.terminate(nil) }
+            let view = MenuHeaderView(contentWidth: width,
+                                      vpnStatus: vpnStatus,
+                                      onClose: { NSApp.terminate(nil) },
+                                      onToggleVpn: { [weak self] in self?.toggleVpn() })
             let it = NSMenuItem()
             it.view = view
             it.isEnabled = false
@@ -1158,6 +1213,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // MARK: VPN 状态
+
+    /// 点击 VPN 胶囊：按当前状态切换（关 → 开，开 → 关，失败 → 重启）。
+    private func toggleVpn() {
+        guard !isTogglingVpn else { return }
+        let action: String
+        switch vpnStatus {
+        case .off:     action = "on"
+        case .running: action = "off"
+        case .failed:  action = "restart"
+        }
+        isTogglingVpn = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            Self.runVpnCLI(action)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isTogglingVpn = false
+                self.probeVpn()          // 立即重探一次，圆点马上反映新状态
+            }
+        }
+    }
+
+    /// 调用本地 vpn 脚本（~/.local/bin/vpn）切换内核与系统代理。
+    /// 脚本内部走 sudo -n /usr/local/bin/clash-root（sudoers 已 NOPASSWD），无需密码。
+    private static func runVpnCLI(_ action: String) {
+        let script = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/bin/vpn").path
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/bash")
+        task.arguments = ["-c", "exec \"\(script)\" \(action)"]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        do { try task.run() } catch { return }
+        task.waitUntilExit()
+    }
 
     private func probeVpn() {
         guard !isProbingVpn else { return }
