@@ -291,16 +291,16 @@ let menuHeaderFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
 let menuHeaderLogoTitleGap: CGFloat = 6
 /// 标题文字与 VPN 胶囊之间的间距。
 let menuHeaderVpnDotGap: CGFloat = 6
-/// VPN 胶囊高度（胶囊半径 = 高度的一半）。
-let menuHeaderVpnPillHeight: CGFloat = 16
+/// VPN 胶囊高度：与「退出」胶囊按钮一致（18pt）。
+let menuHeaderVpnPillHeight: CGFloat = 18
 /// 胶囊内左右内边距。
-let menuHeaderVpnPillPadding: CGFloat = 6
+let menuHeaderVpnPillPadding: CGFloat = 7
 /// 胶囊内「VPN」与圆点的间距。
 let menuHeaderVpnPillDotGap: CGFloat = 4
 /// 胶囊内圆点直径。
 let menuHeaderVpnPillDotSize: CGFloat = 6
-/// 胶囊内「VPN」文字字号。
-let menuHeaderVpnPillFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
+/// 胶囊内「VPN」文字字体：与「退出」按钮一致（系统字体 11pt medium）。
+let menuHeaderVpnPillFont = NSFont.systemFont(ofSize: 11, weight: .medium)
 
 /// VPN 状态（联动本机 mihomo 内核）：标题行里的小圆点颜色。
 enum VpnStatus: String {
@@ -389,19 +389,23 @@ final class VpnSwitchButton: NSButton {
         let radius = bounds.height / 2
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
                                 xRadius: radius, yRadius: radius)
-        // 胶囊底色 + 细描边：用 labelColor 的低透明度，深浅色外观自动跟随
-        let fillAlpha: CGFloat = pressed ? 0.20 : (hovered ? 0.14 : 0.08)
-        NSColor.labelColor.withAlphaComponent(fillAlpha).setFill()
-        path.fill()
-        NSColor.labelColor.withAlphaComponent(hovered ? 0.32 : 0.18).setStroke()
-        path.lineWidth = 1
-        path.stroke()
+        // 与「退出」胶囊按钮同款：默认透明底 + separatorColor 描边；悬停时 controlAccentColor 填充
+        if hovered {
+            NSColor.controlAccentColor.withAlphaComponent(pressed ? 0.75 : 1.0).setFill()
+            path.fill()
+        } else {
+            NSColor.clear.setFill()
+            path.fill()
+            NSColor.separatorColor.setStroke()
+            path.lineWidth = 1
+            path.stroke()
+        }
 
-        // 「VPN」文字垂直居中
+        // 「VPN」文字垂直居中（字体、字重、字号与「退出」一致）
         let label = "VPN" as NSString
         let attrs: [NSAttributedString.Key: Any] = [
             .font: menuHeaderVpnPillFont,
-            .foregroundColor: NSColor.secondaryLabelColor,
+            .foregroundColor: hovered ? NSColor.white : NSColor.secondaryLabelColor,
         ]
         let labelSize = label.size(withAttributes: attrs)
         label.draw(at: NSPoint(x: menuHeaderVpnPillPadding,
@@ -429,7 +433,7 @@ final class VpnSwitchButton: NSButton {
     }
 }
 
-/// 标题行视图：logo + NetSpeed + VPN 开关胶囊，右侧「退出」胶囊按钮。
+/// 标题行视图：logo + NetSpeed，右侧 VPN 开关胶囊 + 「退出」胶囊按钮（最右）。
 /// 这是菜单里唯一的自定义视图——原生菜单项无法把控件贴到最右缘。
 final class MenuHeaderView: NSView {
     private let titleLabel = NSTextField(labelWithString: "NetSpeed")
@@ -476,14 +480,20 @@ final class MenuHeaderView: NSView {
         let buttonW: CGFloat = 44
         let gapLogoTitle = menuHeaderLogoTitleGap
 
-        closeButton.frame = NSRect(x: bounds.width - menuHeaderTrailingInset - buttonW,
+        // 右侧两枚胶囊：退出按钮在最右，VPN 开关在它左侧
+        let pillSize = VpnSwitchButton.pillSize()
+        let buttonX = bounds.width - menuHeaderTrailingInset - buttonW
+        closeButton.frame = NSRect(x: buttonX,
                                    y: (h - buttonH) / 2,
                                    width: buttonW, height: buttonH)
+        vpnSwitch.frame = NSRect(x: buttonX - menuHeaderVpnDotGap - pillSize.width,
+                                 y: (h - pillSize.height) / 2,
+                                 width: pillSize.width, height: pillSize.height)
 
         // logo 与标题整体靠左：logo 紧贴菜单左内边距（menuHeaderLeadingInset = 0）
         let titleX = menuHeaderLeadingInset + menuLogoSize + gapLogoTitle
         let titleH: CGFloat = 17
-        // 标题标签只占文字本身的宽度：否则它会盖住右侧的 VPN 胶囊，点击会被标签吃掉
+        // 标题标签只占文字本身的宽度，不延伸到右侧按钮区
         let titleW = (titleLabel.stringValue as NSString)
             .size(withAttributes: [.font: menuHeaderFont]).width
         // NSTextField 的 cell 自带约 2pt 内边距，宽度要多给一点，否则文字会被截断成「NetSpe…」
@@ -491,13 +501,6 @@ final class MenuHeaderView: NSView {
                                   y: (h - titleH) / 2,
                                   width: min(ceil(titleW) + 5, max(0, closeButton.frame.minX - 8 - titleX)),
                                   height: titleH)
-
-        // VPN 开关胶囊：紧跟在标题文字右侧
-        let pillSize = VpnSwitchButton.pillSize()
-        let pillX = titleX + titleW + menuHeaderVpnDotGap
-        vpnSwitch.frame = NSRect(x: pillX,
-                                 y: (h - pillSize.height) / 2,
-                                 width: pillSize.width, height: pillSize.height)
     }
 
     /// logo 画在标题左侧（自己绘制，避免 NSImageView 对 SVG 的处理差异）。
