@@ -289,10 +289,18 @@ let menuHeaderHeight: CGFloat = 30
 let menuHeaderFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
 /// 标题行里 logo 与标题文字之间的间距（layout 与 draw 共用）。
 let menuHeaderLogoTitleGap: CGFloat = 6
-/// 标题文字与 VPN 状态圆点之间的间距。
+/// 标题文字与 VPN 胶囊之间的间距。
 let menuHeaderVpnDotGap: CGFloat = 6
-/// VPN 状态圆点直径。
-let menuHeaderVpnDotSize: CGFloat = 8
+/// VPN 胶囊高度（胶囊半径 = 高度的一半）。
+let menuHeaderVpnPillHeight: CGFloat = 16
+/// 胶囊内左右内边距。
+let menuHeaderVpnPillPadding: CGFloat = 6
+/// 胶囊内「VPN」与圆点的间距。
+let menuHeaderVpnPillDotGap: CGFloat = 4
+/// 胶囊内圆点直径。
+let menuHeaderVpnPillDotSize: CGFloat = 6
+/// 胶囊内「VPN」文字字号。
+let menuHeaderVpnPillFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
 
 /// VPN 状态（联动本机 mihomo 内核）：标题行里的小圆点颜色。
 enum VpnStatus: String {
@@ -391,13 +399,42 @@ final class MenuHeaderView: NSView {
         Self.tintedTemplate(logo, color: .labelColor)
             .draw(in: logoRect, from: .zero, operation: .sourceOver, fraction: 1.0)
 
-        // VPN 状态圆点：紧跟在标题文字右侧，颜色区分 运行中 / 失败 / 未打开
-        let textW = (titleLabel.stringValue as NSString)
+        // VPN 胶囊：标题文字右侧的「VPN ●」，未打开时不展示
+        guard vpnStatus != .off else { return }
+        let titleW = (titleLabel.stringValue as NSString)
             .size(withAttributes: [.font: menuHeaderFont]).width
-        let dotX = menuHeaderLeadingInset + menuLogoSize + menuHeaderLogoTitleGap + textW + menuHeaderVpnDotGap
-        let dotRect = NSRect(x: dotX,
-                             y: (bounds.height - menuHeaderVpnDotSize) / 2,
-                             width: menuHeaderVpnDotSize, height: menuHeaderVpnDotSize)
+        let label = "VPN" as NSString
+        let labelAttrs: [NSAttributedString.Key: Any] = [
+            .font: menuHeaderVpnPillFont,
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]
+        let labelSize = label.size(withAttributes: labelAttrs)
+        let pillW = menuHeaderVpnPillPadding * 2 + labelSize.width
+            + menuHeaderVpnPillDotGap + menuHeaderVpnPillDotSize
+        let pillX = menuHeaderLeadingInset + menuLogoSize + menuHeaderLogoTitleGap
+            + titleW + menuHeaderVpnDotGap
+        let pillRect = NSRect(x: pillX,
+                              y: (bounds.height - menuHeaderVpnPillHeight) / 2,
+                              width: pillW, height: menuHeaderVpnPillHeight)
+        let pill = NSBezierPath(roundedRect: pillRect,
+                                xRadius: menuHeaderVpnPillHeight / 2,
+                                yRadius: menuHeaderVpnPillHeight / 2)
+        // 胶囊底色 + 细描边（用 labelColor 的低透明度，深浅色外观自动跟随）
+        NSColor.labelColor.withAlphaComponent(0.08).setFill()
+        pill.fill()
+        NSColor.labelColor.withAlphaComponent(0.18).setStroke()
+        pill.lineWidth = 1
+        pill.stroke()
+
+        // 「VPN」文字垂直居中
+        label.draw(at: NSPoint(x: pillRect.minX + menuHeaderVpnPillPadding,
+                               y: pillRect.midY - labelSize.height / 2),
+                   withAttributes: labelAttrs)
+
+        // 状态圆点：绿 = 运行中，红 = 运行失败
+        let dotRect = NSRect(x: pillRect.minX + menuHeaderVpnPillPadding + labelSize.width + menuHeaderVpnPillDotGap,
+                             y: pillRect.midY - menuHeaderVpnPillDotSize / 2,
+                             width: menuHeaderVpnPillDotSize, height: menuHeaderVpnPillDotSize)
         vpnStatus.dotColor.setFill()
         NSBezierPath(ovalIn: dotRect).fill()
     }
