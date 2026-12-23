@@ -299,8 +299,11 @@ let menuHeaderVpnPillPadding: CGFloat = 7
 let menuHeaderVpnPillDotGap: CGFloat = 4
 /// 胶囊内圆点直径。
 let menuHeaderVpnPillDotSize: CGFloat = 6
-/// 胶囊内「VPN」文字字体：与「退出」按钮一致（系统字体 11pt medium）。
-let menuHeaderVpnPillFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+/// 标题行两枚胶囊（VPN / 退出）共用的文字字体：系统字体 11pt regular。
+/// 用 regular 而不是 medium：同字号下 SF Pro 的大写拉丁字母（VPN）比苹方汉字（退出）
+/// 笔画明显更粗，medium 时实测笔画 3px vs 2px，看起来就像 VPN 被加粗了；
+/// 统一降到 regular 后两者都是 2px，源码与视觉都一致。
+let menuHeaderPillFont = NSFont.systemFont(ofSize: 11, weight: .regular)
 
 /// VPN 状态（联动本机 mihomo 内核）：标题行里的小圆点颜色。
 enum VpnStatus: String {
@@ -365,6 +368,9 @@ final class VpnSwitchButton: NSButton {
         target = self
         action = #selector(tapped)
         toolTip = status.switchToolTip
+        // 与 ExitPillButton 一样走 layer 渲染：否则文字走非图层化路径，
+        // 抗锯齿更重，视觉上「VPN」会比「退出」显粗
+        wantsLayer = true
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
@@ -404,7 +410,7 @@ final class VpnSwitchButton: NSButton {
         // 「VPN」文字垂直居中（字体、字重、字号与「退出」一致）
         let label = "VPN" as NSString
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: menuHeaderVpnPillFont,
+            .font: menuHeaderPillFont,
             .foregroundColor: hovered ? NSColor.white : NSColor.secondaryLabelColor,
         ]
         let labelSize = label.size(withAttributes: attrs)
@@ -426,7 +432,7 @@ final class VpnSwitchButton: NSButton {
     /// 胶囊尺寸：左右内边距 + 「VPN」文字 + 间距 + 圆点。
     static func pillSize() -> NSSize {
         let labelW = ("VPN" as NSString)
-            .size(withAttributes: [.font: menuHeaderVpnPillFont]).width
+            .size(withAttributes: [.font: menuHeaderPillFont]).width
         let w = menuHeaderVpnPillPadding * 2 + labelW
             + menuHeaderVpnPillDotGap + menuHeaderVpnPillDotSize
         return NSSize(width: w, height: menuHeaderVpnPillHeight)
@@ -583,7 +589,7 @@ final class ExitPillButton: NSButton {
 
         let text = "退出" as NSString
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+            .font: menuHeaderPillFont,
             .foregroundColor: hovered ? NSColor.white : NSColor.secondaryLabelColor,
         ]
         let size = text.size(withAttributes: attrs)
