@@ -289,12 +289,12 @@ let menuHeaderHeight: CGFloat = 30
 let menuHeaderFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
 /// 标题行里 logo 与标题文字之间的间距（layout 与 draw 共用）。
 let menuHeaderLogoTitleGap: CGFloat = 6
-/// 标题文字与 VPN 胶囊之间的间距。
-let menuHeaderVpnDotGap: CGFloat = 6
-/// VPN 胶囊高度：与「退出」胶囊按钮一致（18pt）。
+/// 两枚胶囊（VPN / 退出）之间的间距。
+let menuHeaderPillGap: CGFloat = 6
+/// 胶囊高度：VPN 与退出两枚一致（18pt）。
 let menuHeaderVpnPillHeight: CGFloat = 18
-/// 胶囊内左右内边距。
-let menuHeaderVpnPillPadding: CGFloat = 7
+/// 胶囊内左右内边距（两枚胶囊共用，内容各自居中）。
+let menuHeaderPillPadding: CGFloat = 7
 /// 胶囊内「VPN」与圆点的间距。
 let menuHeaderVpnPillDotGap: CGFloat = 4
 /// 胶囊内圆点直径。
@@ -304,6 +304,15 @@ let menuHeaderVpnPillDotSize: CGFloat = 6
 /// 笔画明显更粗，medium 时实测笔画 3px vs 2px，看起来就像 VPN 被加粗了；
 /// 统一降到 regular 后两者都是 2px，源码与视觉都一致。
 let menuHeaderPillFont = NSFont.systemFont(ofSize: 11, weight: .regular)
+/// 两枚胶囊共用的宽度：取内容更宽的那一枚（VPN = 文字 + 间距 + 圆点）再加左右内边距。
+/// 宽度一致后两枚胶囊视觉上等宽，内部内容各自水平居中。
+let menuHeaderPillWidth: CGFloat = {
+    let vpnW = ("VPN" as NSString).size(withAttributes: [.font: menuHeaderPillFont]).width
+    let exitW = ("退出" as NSString).size(withAttributes: [.font: menuHeaderPillFont]).width
+    let vpnNeed = ceil(vpnW) + menuHeaderVpnPillDotGap + menuHeaderVpnPillDotSize + menuHeaderPillPadding * 2
+    let exitNeed = ceil(exitW) + menuHeaderPillPadding * 2
+    return max(vpnNeed, exitNeed)
+}()
 
 /// VPN 状态（联动本机 mihomo 内核）：标题行里的小圆点颜色。
 enum VpnStatus: String {
@@ -407,19 +416,21 @@ final class VpnSwitchButton: NSButton {
             path.stroke()
         }
 
-        // 「VPN」文字垂直居中（字体、字重、字号与「退出」一致）
+        // 「VPN」+ 圆点作为一组整体水平居中（与「退出」文字居中方式一致）
         let label = "VPN" as NSString
         let attrs: [NSAttributedString.Key: Any] = [
             .font: menuHeaderPillFont,
             .foregroundColor: hovered ? NSColor.white : NSColor.secondaryLabelColor,
         ]
         let labelSize = label.size(withAttributes: attrs)
-        label.draw(at: NSPoint(x: menuHeaderVpnPillPadding,
+        let contentW = labelSize.width + menuHeaderVpnPillDotGap + menuHeaderVpnPillDotSize
+        let contentX = (bounds.width - contentW) / 2
+        label.draw(at: NSPoint(x: contentX,
                                y: (bounds.height - labelSize.height) / 2),
                    withAttributes: attrs)
 
         // 状态圆点：绿 = 运行中，红 = 运行失败，灰 = 未打开
-        let dotRect = NSRect(x: menuHeaderVpnPillPadding + labelSize.width + menuHeaderVpnPillDotGap,
+        let dotRect = NSRect(x: contentX + labelSize.width + menuHeaderVpnPillDotGap,
                              y: (bounds.height - menuHeaderVpnPillDotSize) / 2,
                              width: menuHeaderVpnPillDotSize,
                              height: menuHeaderVpnPillDotSize)
@@ -429,13 +440,9 @@ final class VpnSwitchButton: NSButton {
 
     @objc private func tapped() { onClick?() }
 
-    /// 胶囊尺寸：左右内边距 + 「VPN」文字 + 间距 + 圆点。
+    /// 胶囊尺寸：与「退出」胶囊等宽（menuHeaderPillWidth）、等高。
     static func pillSize() -> NSSize {
-        let labelW = ("VPN" as NSString)
-            .size(withAttributes: [.font: menuHeaderPillFont]).width
-        let w = menuHeaderVpnPillPadding * 2 + labelW
-            + menuHeaderVpnPillDotGap + menuHeaderVpnPillDotSize
-        return NSSize(width: w, height: menuHeaderVpnPillHeight)
+        NSSize(width: menuHeaderPillWidth, height: menuHeaderVpnPillHeight)
     }
 }
 
@@ -482,8 +489,8 @@ final class MenuHeaderView: NSView {
     override func layout() {
         super.layout()
         let h = bounds.height
-        let buttonH: CGFloat = 18
-        let buttonW: CGFloat = 44
+        let buttonH: CGFloat = menuHeaderVpnPillHeight
+        let buttonW: CGFloat = menuHeaderPillWidth
         let gapLogoTitle = menuHeaderLogoTitleGap
 
         // 右侧两枚胶囊：退出按钮在最右，VPN 开关在它左侧
@@ -492,7 +499,7 @@ final class MenuHeaderView: NSView {
         closeButton.frame = NSRect(x: buttonX,
                                    y: (h - buttonH) / 2,
                                    width: buttonW, height: buttonH)
-        vpnSwitch.frame = NSRect(x: buttonX - menuHeaderVpnDotGap - pillSize.width,
+        vpnSwitch.frame = NSRect(x: buttonX - menuHeaderPillGap - pillSize.width,
                                  y: (h - pillSize.height) / 2,
                                  width: pillSize.width, height: pillSize.height)
 
