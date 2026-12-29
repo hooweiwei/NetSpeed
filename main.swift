@@ -711,10 +711,6 @@ final class UpdateManager: NSObject {
 
     private override init() { super.init() }
 
-    func debugSetState(_ newState: UpdateState) {
-        state = newState
-    }
-
     /// 当前运行版本（去 v 前缀）
     var currentVersion: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.0"
@@ -1251,21 +1247,26 @@ final class MenuHeaderView: NSView {
     private var tooltipPanel: NSPanel?
     private var tooltipLabel: NSTextField?
     private var tooltipEffectView: NSVisualEffectView?
-    private var pendingTooltipItem: DispatchWorkItem?
+    private var hoverEnteredAt: TimeInterval = 0
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        // 菜单窗口由系统复用（关闭时仅隐藏而不移除 view），定时器改由 menuWillOpen / menuDidClose 精确控制
-        if window == nil { stopHoverTracking() }
+        // 新挂载的标题行视图在窗口内时确保追踪开启；被移除（window == nil）时立即停止
+        if window != nil {
+            startHoverTracking()
+        } else {
+            stopHoverTracking()
+        }
     }
 
     deinit { stopHoverTracking() }
 
     func startHoverTracking() {
-        hoverTimer?.invalidate()
-        let timer = Timer(timeInterval: 0.06, repeats: true) { [weak self] _ in
-            self?.pollHover()
-        }
+        stopHoverTracking()
+        // NSMenu.popUp 打开期间 RunLoop 运行在 NSEventTrackingRunLoopMode（.eventTracking）：
+        // 必须显式加到该 mode，默认 common/default 在该模式下不会触发。
+        let timer = Timer(timeInterval: 0.06, repeats: true) { [weak self] _ in self?.pollHover() }
+        RunLoop.main.add(timer, forMode: .eventTracking)
         RunLoop.main.add(timer, forMode: .common)
         hoverTimer = timer
     }
@@ -1273,8 +1274,6 @@ final class MenuHeaderView: NSView {
     func stopHoverTracking() {
         hoverTimer?.invalidate()
         hoverTimer = nil
-        pendingTooltipItem?.cancel()
-        pendingTooltipItem = nil
         tooltipPanel?.orderOut(nil)
         activeTooltipButton = nil
         for btn in [vpnButton, updateButton, launchButton, exitButton] { btn.setHovered(false) }
@@ -1282,32 +1281,18 @@ final class MenuHeaderView: NSView {
 
     private func buttonScreenRect(_ btn: HeaderIconButton) -> NSRect? {
         guard let win = btn.window else { return nil }
-        let p1 = btn.convert(NSPoint(x: 0, y: 0), to: nil)
-        let p2 = btn.convert(NSPoint(x: btn.bounds.width, y: btn.bounds.height), to: nil)
-        let r1 = win.convertToScreen(NSRect(x: p1.x, y: p1.y, width: 0, height: 0))
-        let r2 = win.convertToScreen(NSRect(x: p2.x, y: p2.y, width: 0, height: 0))
-        return NSRect(x: min(r1.origin.x, r2.origin.x), y: min(r1.origin.y, r2.origin.y),
-                      width: abs(r2.origin.x - r1.origin.x), height: abs(r2.origin.y - r1.origin.y))
+        // 注意：NSWindow.frame 本身就是屏幕坐标，绝不能对它再调 convertToScreen（会重复加原点偏移）
+        return win.convertToScreen(btn.convert(btn.bounds, to: nil))
     }
 
     private func pollHover() {
-        if CommandLine.arguments.contains("--demo-hover") {
-            if activeTooltipButton !== updateButton {
-                activeTooltipButton = updateButton
-                updateButton.setHovered(true)
-                showTooltip(for: updateButton)
-            }
-            return
-        }
         let mouse = NSEvent.mouseLocation
         // 快速路径：鼠标不在菜单窗口内且当前无提示气泡时直接跳过，零逐按钮换算开销
         if let win = window {
-            let winScreen = win.convertToScreen(win.frame)
+            let winScreen = win.frame
             if !winScreen.insetBy(dx: -40, dy: -40).contains(mouse) && tooltipPanel?.isVisible != true {
                 if activeTooltipButton != nil {
                     activeTooltipButton = nil
-                    pendingTooltipItem?.cancel()
-                    pendingTooltipItem = nil
                     tooltipPanel?.orderOut(nil)
                 }
                 for btn in [vpnButton, updateButton, launchButton, exitButton] { btn.setHovered(false) }
@@ -1321,16 +1306,17 @@ final class MenuHeaderView: NSView {
             btn.setHovered(inBtn)
             if inBtn { found = btn }
         }
-        guard found !== activeTooltipButton else { return }
+        if let cur = activeTooltipButton, cur === found, tooltipPanel?.isVisible == true { return }
+        if activeTooltipButton === found, found != nil {
+            if ProcessInfo.processInfo.systemUptime - hoverEnteredAt >= 0.35, !found!.tooltipText.isEmpty {
+                showTooltip(for: found!)
+            }
+            return
+        }
         activeTooltipButton = found
-        pendingTooltipItem?.cancel()
-        pendingTooltipItem = nil
         tooltipPanel?.orderOut(nil)
-
-        guard let btn = found, !btn.tooltipText.isEmpty else { return }
-        let item = DispatchWorkItem { [weak self] in self?.showTooltip(for: btn) }
-        pendingTooltipItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
+        // 用事件追踪 RunLoop 下的轮询时间差触发气泡（避免 DispatchQueue.main.asyncAfter 被菜单模态循环阻塞）
+        hoverEnteredAt = ProcessInfo.processInfo.systemUptime
     }
 
     private func refreshTooltipContent() {
@@ -1351,9 +1337,9 @@ final class MenuHeaderView: NSView {
         if let existing = tooltipPanel {
             panel = existing
         } else {
-            panel = NSPanel(contentRect: NSRect(origin: .zero, size: panelSize),
-                            styleMask: [.borderless, .nonactivatingPanel],
-                            backing: .buffered, defer: false)
+            panel = TooltipPanel(contentRect: NSRect(origin: .zero, size: panelSize),
+                                 styleMask: [.borderless, .nonactivatingPanel],
+                                 backing: .buffered, defer: false)
             panel.isOpaque = false
             panel.backgroundColor = .clear
             panel.hasShadow = true
@@ -1405,6 +1391,12 @@ final class MenuHeaderView: NSView {
         }
         panel.orderFront(nil)
     }
+}
+
+/// 只用于展示提示的浮层：永不获取键盘/主窗口焦点，避免打断 NSMenu 的模态追踪
+final class TooltipPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
 }
 
 private extension VpnStatus {
@@ -1906,6 +1898,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
     }
 
+    /// 全量重填菜单前先停掉旧标题行视图的悬停定时器（避免被移除视图残留 Timer 空转）
+    private func clearMenuItems(_ menu: NSMenu) {
+        for item in menu.items {
+            (item.view as? MenuHeaderView)?.stopHoverTracking()
+        }
+        menu.removeAllItems()
+    }
+
     /// 菜单 delegate：打开瞬间强制重填一次，保证展示的就是最新排名。
     /// 同时在这里重新测定并「钉住」进程名列宽——打开之后的定时重填全部沿用该值，
     /// 菜单宽度在整段打开期间保持恒定。
@@ -1916,7 +1916,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var nameW: CGFloat = 0
         for p in topProcesses { nameW = max(nameW, measuredWidth(p.name)) }
         pinnedNameW = min(nameW, menuNameMaxW)
-        menu.removeAllItems()
+        clearMenuItems(menu)
         fillRows(into: menu, nameW: pinnedNameW)
     }
 
@@ -1982,7 +1982,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return
         }
-        menu.removeAllItems()
+        clearMenuItems(menu)
         fillRows(into: menu, nameW: pinnedNameW)   // 沿用打开瞬间钉住的列宽，宽度不变
     }
 
@@ -2321,7 +2321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             var nameW: CGFloat = 0
             for p in topProcesses { nameW = max(nameW, measuredWidth(p.name)) }
             pinnedNameW = min(nameW, menuNameMaxW)
-            menu.removeAllItems()
+            clearMenuItems(menu)
             fillRows(into: menu, nameW: pinnedNameW)
             lastMenuSignature = currentMenuSignature()
             return
@@ -2335,9 +2335,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menuNeedsUpdate(menu)
         menuWillOpen(menu)
         isMenuOpen = true
-        launchOnEnabled = CommandLine.arguments.contains("--demo-launch-on") || launchOnEnabled
-        if CommandLine.arguments.contains("--demo-vpn-off") { vpnStatus = .off }
-        else if CommandLine.arguments.contains("--demo-vpn-err") { vpnStatus = .failed }
         // positioning: nil 时 at 为菜单左下角（屏幕坐标），将菜单顶部对齐状态栏按钮底部
         if let win = button.window {
             let btnScreen = win.convertToScreen(button.convert(button.bounds, to: nil))
@@ -2389,19 +2386,6 @@ app.setActivationPolicy(.accessory)   // 不出现在 Dock，纯状态栏应用
 // 调试模式：--show-menu 直接弹出真实菜单并保持打开，供截图核对系统实际渲染效果。
 if CommandLine.arguments.contains("--show-menu") {
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-        if let demoIdx = CommandLine.arguments.firstIndex(of: "--demo-states"),
-           demoIdx + 1 < CommandLine.arguments.count {
-            switch CommandLine.arguments[demoIdx + 1] {
-            case "available":
-                UpdateManager.shared.debugSetState(.available(version: "9.9.9",
-                    zipURL: URL(string: "https://example.com/NetSpeed-9.9.9.zip")!, sha256: nil))
-            case "ready":
-                UpdateManager.shared.debugSetState(.readyToInstall(version: "9.9.9", appBundle: URL(fileURLWithPath: "/tmp/NetSpeed.app")))
-            case "error":
-                UpdateManager.shared.debugSetState(.failed(message: "网络连接失败"))
-            default: break
-            }
-        }
         delegate.showMenuForScreenshot()
     }
 }
