@@ -234,17 +234,16 @@ func batteryChargingWatts() -> Double? {
     guard service != 0 else { return nil }
     defer { IOObjectRelease(service) }
 
-    func number(_ key: String) -> NSNumber? {
-        guard let value = IORegistryEntryCreateCFProperty(
-            service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else { return nil }
-        return value as? NSNumber
-    }
+    // 一次取回电池属性字典，替代原先 3~4 次独立 IORegistryEntryCreateCFProperty 往返。
+    var cfProps: Unmanaged<CFMutableDictionary>?
+    guard IORegistryEntryCreateCFProperties(service, &cfProps, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+          let dict = cfProps?.takeRetainedValue() as? [String: Any] else { return nil }
 
     // 电池供电、充满、优化充电暂停都算「未充电」→ 统一显示 0W
-    guard number("IsCharging")?.boolValue == true else { return 0 }
-    guard let voltageMV = number("Voltage")?.doubleValue, voltageMV > 0 else { return nil }
-    let currentMA = number("Amperage")?.doubleValue
-        ?? number("InstantAmperage")?.doubleValue ?? 0
+    guard (dict["IsCharging"] as? NSNumber)?.boolValue == true else { return 0 }
+    guard let voltageMV = (dict["Voltage"] as? NSNumber)?.doubleValue, voltageMV > 0 else { return nil }
+    let currentMA = (dict["Amperage"] as? NSNumber)?.doubleValue
+        ?? (dict["InstantAmperage"] as? NSNumber)?.doubleValue ?? 0
     // 适配器功率不足时系统可能仍报 IsCharging，但电流为负（实际在放电）→ 按 0W 处理
     guard currentMA > 0 else { return 0 }
     return currentMA * voltageMV / 1_000_000
@@ -526,6 +525,10 @@ final class MenuHeaderView: NSView {
         // 浅色外观下就看不见了。这里按绘制时的外观把它染成 labelColor。
         Self.tintedTemplate(logo, color: .labelColor)
             .draw(in: logoRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+    }
+
+    func updateVpnStatus(_ status: VpnStatus) {
+        if vpnSwitch.status != status { vpnSwitch.status = status }
     }
 
     /// 把单色图染成指定颜色。logo 是单色形状，所以不需要单独的深色资源。
@@ -811,6 +814,17 @@ func menuSymbolImage(_ source: NSImage,
     return img
 }
 
+private var cachedMenuIcons: [String: NSImage] = [:]
+
+/// 功耗行三个图标是固定名称，裁墨迹只需在首次用到时算一次，之后直接复用。
+func cachedMenuSymbolImage(_ name: String, inkSize: CGFloat) -> NSImage? {
+    let key = "\(name)#\(inkSize)"
+    if let cached = cachedMenuIcons[key] { return cached }
+    let image = menuSymbolImage(name, accessibilityDescription: "", inkSize: inkSize)
+    if let image { cachedMenuIcons[key] = image }
+    return image
+}
+
 /// SF Symbol 便捷入口。
 func menuSymbolImage(_ name: String,
                      accessibilityDescription: String,
@@ -824,15 +838,12 @@ func menuSymbolImage(_ name: String,
                            pointSize: pointSize, targetSize: targetSize, inkSize: inkSize)
 }
 
-/// 把图像画进当前上下文。SVG 走 cgImage（`draw(in:)` 在位图上下文里对 SVG 表现不稳定），
-/// 位图/符号走常规 `draw(in:)`。
+/// 把图像画进当前上下文。直接调 NSImageRep.draw(in:)——既支持 SVG 矢量缩放到小位图，
+/// 又绝不触发 NSImage.cgImage(forProposedRect:)（后者会按 SVG 原始尺寸 1144×1590px
+/// 生成一张 ~14MB 的 CGImage 并常驻缓存，导致菜单栏小图标占用 14MB 内存）。
 private func drawImage(_ image: NSImage, in rect: NSRect) {
-    if image.representations.first is NSBitmapImageRep {
-        image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
-        return
-    }
-    if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-        NSGraphicsContext.current?.cgContext.draw(cg, in: rect)
+    if let rep = image.representations.first {
+        rep.draw(in: rect)
     } else {
         image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
     }
@@ -875,62 +886,102 @@ private func inkBounds(_ rep: NSBitmapImageRep) -> CGRect {
 ///    - 返回 204 → `.running`（绿）
 ///    - 否则 → `.failed`（红，内核在跑但出不去）
 enum VpnProbe {
-    static let apiVersionURL = URL(string: "http://127.0.0.1:9090/version")!
-    static let connectivityURL = URL(string: "https://www.google.com/generate_204")!
-    static let proxyHost = "127.0.0.1"
+    private static let apiHost = "127.0.0.1"
+    private static let apiPort: Int32 = 9090
+    private static let proxyHost = "127.0.0.1"
     static let proxyPort = 7890
     static let mihomoPath = "/Library/PrivilegedHelperTools/mihomo"
 
-    static func detect() -> VpnStatus {
-        guard let apiCode = statusCode(apiVersionURL, proxyPort: nil, timeout: 0.8), apiCode == 200 else {
-            // API 不通：区分「没开」和「开了但挂了」
+    /// checkExternal=false 时只查本地 9090 控制接口（快且零外网流量），供菜单关闭时使用。
+    static func detect(checkExternal: Bool) -> VpnStatus {
+        let apiReq = "GET /version HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nConnection: close\r\n\r\n"
+        guard statusCode(host: apiHost, port: apiPort, request: apiReq, timeout: 0.8) == 200 else {
             return coreProcessRunning() ? .failed : .off
         }
-        // 内核活着 → 经代理端口验一下能不能真的出网
-        let code = statusCode(connectivityURL, proxyPort: proxyPort, timeout: 4)
+        guard checkExternal else { return .running }
+        // 直接经本地 HTTP 代理请求明文 generate_204，无需建 TLS，也不依赖 URLSession/CFNetwork 缓存。
+        let probeReq = "GET http://www.gstatic.com/generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n"
+        let code = statusCode(host: proxyHost, port: Int32(proxyPort), request: probeReq, timeout: 4)
         return code == 204 ? .running : .failed
     }
 
-    /// 发起一次 GET 并返回 HTTP 状态码；超时/连接失败返回 nil。
-    /// - Parameter proxyPort: 非 nil 时显式经该本地代理端口访问（不管系统代理开没开）
-    private static func statusCode(_ url: URL, proxyPort: Int?, timeout: TimeInterval) -> Int? {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = timeout
-        config.timeoutIntervalForResource = timeout
-        config.waitsForConnectivity = false
-        if let port = proxyPort {
-            config.connectionProxyDictionary = [
-                "HTTPEnable": 1,
-                "HTTPProxy": proxyHost,
-                "HTTPPort": port,
-                "HTTPSEnable": 1,
-                "HTTPSProxy": proxyHost,
-                "HTTPSPort": port,
-            ]
-        }
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+    /// 原生 BSD socket 轻量 HTTP 探测：非阻塞 connect + poll 超时，无需 URLSession 或 TLS 会话缓存。
+    private static func statusCode(host: String, port: Int32, request: String, timeout: TimeInterval) -> Int? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
 
-        let sem = DispatchSemaphore(value: 0)
-        var code: Int?
-        session.dataTask(with: url) { _, response, _ in
-            code = (response as? HTTPURLResponse)?.statusCode
-            sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + timeout + 0.5)
-        return code
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(port).bigEndian
+        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else { return nil }
+
+        let cr = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        let timeoutMs = Int32(max(1, min(Double(Int32.max), timeout * 1000)))
+        if cr != 0 {
+            guard errno == EINPROGRESS else { return nil }
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            guard poll(&pfd, 1, timeoutMs) == 1 else { return nil }
+            var soerr: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &len) == 0, soerr == 0 else { return nil }
+        }
+
+        _ = fcntl(fd, F_SETFL, flags)
+        let tv = timeval(tv_sec: Int(timeout),
+                         tv_usec: Int32((timeout.truncatingRemainder(dividingBy: 1)) * 1_000_000))
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, [tv], socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, [tv], socklen_t(MemoryLayout<timeval>.size))
+
+        let bytes = Array(request.utf8)
+        var sent = 0
+        while sent < bytes.count {
+            let n = bytes.withUnsafeBytes { ptr -> Int in
+                send(fd, ptr.baseAddress!.advanced(by: sent), bytes.count - sent, 0)
+            }
+            if n <= 0 { return nil }
+            sent += n
+        }
+
+        var buf = [UInt8](repeating: 0, count: 64)
+        let n = recv(fd, &buf, buf.count, 0)
+        guard n > 0, let text = String(bytes: buf[0..<n], encoding: .isoLatin1) else { return nil }
+        let parts = text.split(separator: " ", maxSplits: 2)
+        guard parts.count >= 2 else { return nil }
+        return Int(parts[1])
     }
 
-    /// mihomo 内核进程是否在跑（用 pgrep 匹配启动命令里的内核路径）。
+    /// mihomo 内核进程是否在跑：直接在内核进程表里按可执行路径匹配，免去 fork pgrep 的开销。
     private static func coreProcessRunning() -> Bool {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        task.arguments = ["-f", "^" + mihomoPath]
-        task.standardOutput = FileHandle.nullDevice
-        task.standardError = FileHandle.nullDevice
-        do { try task.run() } catch { return false }
-        task.waitUntilExit()
-        return task.terminationStatus == 0
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var size = 0
+        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return false }
+        let strideSize = MemoryLayout<kinfo_proc>.stride
+        var procs = [kinfo_proc](repeating: kinfo_proc(), count: size / strideSize + 16)
+        var byteCount = procs.count * strideSize
+        guard sysctl(&mib, 4, &procs, &byteCount, nil, 0) == 0 else { return false }
+        let count = byteCount / strideSize
+        let pathCapacity = 4096
+        var pathBuffer = [CChar](repeating: 0, count: pathCapacity)
+        for i in 0..<count {
+            let pid = procs[i].kp_proc.p_pid
+            guard pid > 0 else { continue }
+            let len = proc_pidpath(Int32(pid), &pathBuffer, UInt32(pathCapacity))
+            guard len > 0 else { continue }
+            if String(cString: pathBuffer) == mihomoPath { return true }
+        }
+        return false
     }
 }
 
@@ -978,20 +1029,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var isMenuOpen = false          // 菜单是否处于打开状态（打开期间才需要实时重填）
     private var lastMenuSignature = ""      // 上次渲染的 Top10 内容签名：数据没变就不重填，避免闪烁
+    private var lastRenderedSpeed: (up: String, down: String)?
 
     // VPN 状态：标题行小圆点。后台探测，不阻塞主线程
     private var vpnStatus: VpnStatus = .off
     private var isProbingVpn = false
     private var isTogglingVpn = false
+    private var vpnPollCounter = 0
     // 进程名列宽：菜单【打开瞬间】按当时最宽进程名测一次并钉住，打开期间所有重填沿用它，
     // 之后 Top10 数据再怎么变，菜单宽度都恒定（速度列本就按最坏情况恒定预留）。
     private var pinnedNameW: CGFloat = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // 防止 App Nap 拖慢 2 秒定时器；用 AllowingIdleSystemSleep 变体，
-        // 不申请 idleSystemSleepDisabled 位，避免让整机无法空闲睡眠
-        activityTokenLogic()
-
         guard let button = statusItem.button else { return }
         button.imagePosition = .imageOnly
         // 状态栏按钮对 image 有系统默认的横向内容边距（非我们渲染图 padding）。
@@ -1010,25 +1059,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    private var activityToken: NSObjectProtocol?
-
-    private func activityTokenLogic() {
-        // 注意：.userInitiated 自带 idleSystemSleepDisabled 位（0x100000，
-        // 实测 userInitiated=0xffffff vs AllowingIdleSystemSleep=0xefffff），
-        // 那是「用户发起的重活别让系统睡」的语义，会把整机钉住不休眠。
-        // 菜单栏 2 秒定时器只需要防 App Nap，因此改用后者。
-        activityToken = ProcessInfo.processInfo.beginActivity(
-            options: .userInitiatedAllowingIdleSystemSleep, reason: "NetSpeed 定时刷新网速")
-    }
+    // 只在菜单打开期间临时防 App Nap，保证 Top10 按 2 秒刷新；菜单关闭后立刻释放，
+    // 让系统在锁屏 / 屏幕休眠 / 用户长期未交互时自动接管 App Nap 降频节能。
+    private var menuActivityToken: NSObjectProtocol?
 
     /// 退出时显式释放活动令牌，与 beginActivity 成对。
-    /// 进程结束系统本也会回收，但显式 endActivity 更清晰，
-    /// 也避免个别情况下（如 NSApp.terminate）令牌句柄悬空。
     func applicationWillTerminate(_ notification: Notification) {
         powerSampler.close()
-        guard let token = activityToken else { return }
-        ProcessInfo.processInfo.endActivity(token)
-        activityToken = nil
+        if let token = menuActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            menuActivityToken = nil
+        }
     }
 
     // MARK: 菜单
@@ -1049,6 +1090,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 同时在这里重新测定并「钉住」进程名列宽——打开之后的定时重填全部沿用该值，
     /// 菜单宽度在整段打开期间保持恒定。
     func menuNeedsUpdate(_ menu: NSMenu) {
+        // 菜单关闭期间不读 SMC/电池；打开瞬间先刷新一次，让首屏就是当前值。
+        refreshPower()
         lastMenuSignature = currentMenuSignature()
         var nameW: CGFloat = 0
         for p in topProcesses { nameW = max(nameW, measuredWidth(p.name)) }
@@ -1059,11 +1102,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         isMenuOpen = true
-        probeVpn()   // 打开瞬间再探一次，尽量不让圆点显示旧状态
+        if menuActivityToken == nil {
+            menuActivityToken = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep, reason: "NetSpeed 菜单实时刷新")
+        }
+        // 菜单关闭期间进程采样暂停：重开时清空旧快照，第一轮只建基线（速率自然为 0），
+        // 与下一次差分之间的间隔就是真实间隔，不会把关闭期间的累计流量算成尖峰。
+        procLast.removeAll(keepingCapacity: true)
+        sampleProcesses()
+        probeVpn(checkExternal: true)   // 打开瞬间再做完整探测，尽量不让圆点显示旧状态
     }
 
     func menuDidClose(_ menu: NSMenu) {
         isMenuOpen = false
+        if let token = menuActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            menuActivityToken = nil
+        }
     }
 
     private func currentMenuSignature() -> String {
@@ -1081,8 +1136,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let signature = currentMenuSignature()
         guard signature != lastMenuSignature else { return }
         lastMenuSignature = signature
+
+        // 进程行数未变时原地更新文字，避免每 2 秒销毁并重建全部 15 个菜单项、
+        // 重新分配 NSMenuItem / NSView / NSAttributedString。行数变化才走全量重填。
+        let expectedCount = 3 + topProcesses.count + 3
+        if menu.items.count == expectedCount, let header = menu.items.first?.view as? MenuHeaderView {
+            header.updateVpnStatus(vpnStatus)
+            for (index, p) in topProcesses.enumerated() {
+                menu.items[2 + index].attributedTitle = Self.rowTitle(
+                    p.name,
+                    formatSpeed(p.down) + "↓",
+                    formatSpeed(p.up) + "↑",
+                    nameW: pinnedNameW)
+            }
+            let powerValues = [formatWatts(systemPowerW), formatWatts(adapterPowerW), formatWatts(batteryPowerW)]
+            for (offset, label) in ["系统运行功耗", "电源输入功率", "电池充电功率"].enumerated() {
+                menu.items[3 + topProcesses.count + offset].attributedTitle =
+                    Self.powerTitle(label, powerValues[offset], nameW: pinnedNameW)
+            }
+            return
+        }
         menu.removeAllItems()
         fillRows(into: menu, nameW: pinnedNameW)   // 沿用打开瞬间钉住的列宽，宽度不变
+    }
+
+    private static func rowTitle(_ name: String, _ down: String, _ up: String, nameW: CGFloat) -> NSAttributedString {
+        let text = "\(truncateToWidth(name, targetWidth: nameW))\t\(down)\t\(up)"
+        return NSAttributedString(string: text, attributes: [
+            .font: menuFont,
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: menuRowStyle(nameW: nameW),
+        ])
+    }
+
+    private static func powerTitle(_ label: String, _ value: String, nameW: CGFloat) -> NSAttributedString {
+        let text = "\(label)\t\t\(value)"
+        let attr = NSMutableAttributedString(string: text, attributes: [
+            .font: menuFooterFont,
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: menuRowStyle(nameW: nameW),
+        ])
+        let valueRange = NSRange(location: (label as NSString).length + 2, length: (value as NSString).length)
+        attr.addAttribute(.font, value: menuFont, range: valueRange)
+        return attr
     }
 
     /// - Parameter nameW: 进程名列宽。由 menuNeedsUpdate 在打开瞬间钉住
@@ -1106,22 +1202,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return it
         }
 
-        /// 把三列内容拼成「原生 attributedTitle」：一个制表位分隔的字符串。
-        /// 所有行共用同一套制表位，列对齐由排版引擎保证，与文字实际宽度无关。
-        func rowTitle(_ name: String, _ down: String, _ up: String) -> NSAttributedString {
-            let text = "\(truncateToWidth(name, targetWidth: nameW))\t\(down)\t\(up)"
-            return NSAttributedString(string: text, attributes: [
-                .font: menuFont,
-                .foregroundColor: NSColor.labelColor,
-                .paragraphStyle: menuRowStyle(nameW: nameW),
-            ])
-        }
-
         // 进程行：原生菜单项 + 透明占位图标（标题列左缘由系统统一决定）。
         // 点击任意进程行 → 打开活动监视器的「网络」页。
         func processItem(_ name: String, _ down: String, _ up: String) -> NSMenuItem {
             let it = NSMenuItem()
-            it.attributedTitle = rowTitle(name, down, up)
+            it.attributedTitle = Self.rowTitle(name, down, up, nameW: nameW)
             it.image = menuInvisibleIcon
             it.action = #selector(openActivityMonitorNetwork)
             it.target = self
@@ -1134,18 +1219,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 数值与进程行同一字体（SF Mono 11pt），走同一个右对齐制表位 → 与第 3 列严格对齐。
         func powerItem(iconName: String, label: String, value: String) -> NSMenuItem {
             let it = NSMenuItem()
-            // 两个制表位：数值跳过第 2 列（下载列），直接右对齐到第 3 列（上传列）右缘。
-            let text = "\(label)\t\t\(value)"
-            let attr = NSMutableAttributedString(string: text, attributes: [
-                .font: menuFooterFont,
-                .foregroundColor: NSColor.labelColor,
-                .paragraphStyle: menuRowStyle(nameW: nameW),
-            ])
-            let valueRange = NSRange(location: (label as NSString).length + 2, length: (value as NSString).length)
-            attr.addAttribute(.font, value: menuFont, range: valueRange)
-            it.attributedTitle = attr
-            it.image = menuSymbolImage(iconName, accessibilityDescription: label,
-                                       inkSize: menuPowerIconInkSize)
+            it.attributedTitle = Self.powerTitle(label, value, nameW: nameW)
+            it.image = cachedMenuSymbolImage(iconName, inkSize: menuPowerIconInkSize)
             it.action = #selector(openActivityMonitorEnergy)   // 点击任意功耗行 → 活动监视器「能耗」页
             it.target = self
             it.isEnabled = true
@@ -1200,6 +1275,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: 定时刷新
 
     private func render(up: String, down: String) {
+        if let last = lastRenderedSpeed, last.up == up, last.down == down { return }
+        lastRenderedSpeed = (up, down)
         let img = StatusRenderer.image(up: up, down: down)
         statusItem.button?.image = img
         // 显式设 statusItem.length = 图片宽 → 消除系统给图片加的约16pt默认横向padding，
@@ -1209,9 +1286,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refresh() {
-        // 功耗（PSTR/PDTR + 电池充电）：读不到时按 0W 处理
-        refreshPower()
-
         // 状态栏总网速
         let sample = currentBytes()
         if let prev = lastSample {
@@ -1221,11 +1295,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         lastSample = sample
 
-        // 进程流量 Top10（后台跑 nettop，不阻塞主线程）
-        sampleProcesses()
-
-        // VPN 状态（后台探测，不阻塞主线程）
-        probeVpn()
+        if isMenuOpen {
+            // 菜单可见时才需要进程 Top10、功耗与完整 VPN 连通性。
+            refreshPower()
+            sampleProcesses()
+            probeVpn(checkExternal: true)
+        } else {
+            // 关闭时零子进程、零 SMC、零外网：只每 10 秒查一次本地控制接口，
+            // 让下次打开菜单时圆点不至于太旧；打开瞬间仍会完整重探。
+            vpnPollCounter += 1
+            if vpnPollCounter >= 5 {
+                vpnPollCounter = 0
+                probeVpn(checkExternal: false)
+            }
+        }
     }
 
     // MARK: VPN 状态
@@ -1245,7 +1328,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isTogglingVpn = false
-                self.probeVpn()          // 立即重探一次，圆点马上反映新状态
+                self.probeVpn(checkExternal: self.isMenuOpen)   // 立即重探一次，圆点马上反映新状态
             }
         }
     }
@@ -1264,16 +1347,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         task.waitUntilExit()
     }
 
-    private func probeVpn() {
+    private func probeVpn(checkExternal: Bool) {
         guard !isProbingVpn else { return }
         isProbingVpn = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let status = VpnProbe.detect()
+            let status = VpnProbe.detect(checkExternal: checkExternal)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isProbingVpn = false
-                guard status != self.vpnStatus else { return }
-                self.vpnStatus = status
+                // 只查本地接口时无法判断外网连通性失败；保留已有的红色，等打开菜单后完整重探。
+                let resolved = (!checkExternal && status == .running && self.vpnStatus == .failed)
+                    ? self.vpnStatus : status
+                guard resolved != self.vpnStatus else { return }
+                self.vpnStatus = resolved
                 self.refillOpenMenu()   // 状态变了才重填（签名含 VPN 状态），避免闪烁
             }
         }
@@ -1316,7 +1402,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let rows = Self.runNettop()
-            DispatchQueue.main.async {
+            // 菜单处于 tracking（模态跟踪）模式时，DispatchQueue.main.async 会被排到菜单关闭后才执行；
+            // 用 common 模式的 RunLoop block 保证菜单打开期间也能实时刷新 Top10。
+            RunLoop.main.perform(inModes: [.common]) { [weak self] in
                 guard let self else { return }
                 self.applyProcessSample(rows)
                 self.isSamplingProcs = false
@@ -1385,7 +1473,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let alive = Set(rows.map(\.key))
         procLast = procLast.filter { alive.contains($0.key) }
 
+        let wasEmpty = topProcesses.isEmpty
         topProcesses = Array(speeds.sorted { $0.total > $1.total }.prefix(10))
+        // 首次基线（速率为 0 的那轮）返回后，按真实进程名重钉列宽再展示；
+        // 从第二次起 refillOpenMenu 只增量更新文字，宽度保持不动。
+        if wasEmpty, !topProcesses.isEmpty, let menu = statusItem.menu {
+            var nameW: CGFloat = 0
+            for p in topProcesses { nameW = max(nameW, measuredWidth(p.name)) }
+            pinnedNameW = min(nameW, menuNameMaxW)
+            menu.removeAllItems()
+            fillRows(into: menu, nameW: pinnedNameW)
+            lastMenuSignature = currentMenuSignature()
+            return
+        }
         refillOpenMenu()   // 菜单打开中：直接重填当前菜单 → 与状态栏同步实时刷新
     }
 
