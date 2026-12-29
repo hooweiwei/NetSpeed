@@ -1,6 +1,8 @@
 import AppKit
 import Darwin
 import IOKit
+import CryptoKit
+import ServiceManagement
 
 // MARK: - 网速采样：sysctl(NET_RT_IFLIST2) 读取物理网卡与 awdl0 的累计收发字节数
 //
@@ -282,36 +284,15 @@ private func measuredWidth(_ s: String) -> CGFloat {
 let menuHeaderLeadingInset: CGFloat = 12
 /// 标题行右侧内边距。
 let menuHeaderTrailingInset: CGFloat = 14
-/// 标题行高度。
-let menuHeaderHeight: CGFloat = 30
-/// 标题字号：与系统菜单栏/状态栏同量级（13pt），不再放大。
+/// 标题行高度：容纳 22pt 圆角图标按钮并留出上下均匀留白。
+let menuHeaderHeight: CGFloat = 34
+/// 标题字号：与系统菜单栏/状态栏同量级（13pt）。
 let menuHeaderFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
 /// 标题行里 logo 与标题文字之间的间距（layout 与 draw 共用）。
 let menuHeaderLogoTitleGap: CGFloat = 6
-/// 两枚胶囊（VPN / 退出）之间的间距。
-let menuHeaderPillGap: CGFloat = 6
-/// 胶囊高度：VPN 与退出两枚一致（18pt）。
-let menuHeaderVpnPillHeight: CGFloat = 18
-/// 胶囊内左右内边距（两枚胶囊共用，内容各自居中）。
-let menuHeaderPillPadding: CGFloat = 7
-/// 胶囊内「VPN」与圆点的间距。
-let menuHeaderVpnPillDotGap: CGFloat = 4
-/// 胶囊内圆点直径。
-let menuHeaderVpnPillDotSize: CGFloat = 6
-/// 标题行两枚胶囊（VPN / 退出）共用的文字字体：系统字体 11pt regular。
-/// 用 regular 而不是 medium：同字号下 SF Pro 的大写拉丁字母（VPN）比苹方汉字（退出）
-/// 笔画明显更粗，medium 时实测笔画 3px vs 2px，看起来就像 VPN 被加粗了；
-/// 统一降到 regular 后两者都是 2px，源码与视觉都一致。
-let menuHeaderPillFont = NSFont.systemFont(ofSize: 11, weight: .regular)
-/// 两枚胶囊共用的宽度：取内容更宽的那一枚（VPN = 文字 + 间距 + 圆点）再加左右内边距。
-/// 宽度一致后两枚胶囊视觉上等宽，内部内容各自水平居中。
-let menuHeaderPillWidth: CGFloat = {
-    let vpnW = ("VPN" as NSString).size(withAttributes: [.font: menuHeaderPillFont]).width
-    let exitW = ("退出" as NSString).size(withAttributes: [.font: menuHeaderPillFont]).width
-    let vpnNeed = ceil(vpnW) + menuHeaderVpnPillDotGap + menuHeaderVpnPillDotSize + menuHeaderPillPadding * 2
-    let exitNeed = ceil(exitW) + menuHeaderPillPadding * 2
-    return max(vpnNeed, exitNeed)
-}()
+/// 标题行右侧圆角图标按钮尺寸与间距。
+let menuHeaderIconBtnSize: CGFloat = 22
+let menuHeaderIconBtnGap: CGFloat = 5
 
 /// VPN 状态（联动本机 mihomo 内核）：标题行里的小圆点颜色。
 enum VpnStatus: String {
@@ -338,9 +319,9 @@ enum VpnStatus: String {
     /// 开关胶囊的悬停提示（说明点击后会做什么）
     var switchToolTip: String {
         switch self {
-        case .running: return "VPN 运行中 · 点击关闭"
-        case .failed:  return "VPN 运行失败 · 点击重启"
-        case .off:     return "VPN 未打开 · 点击开启"
+        case .running: return "系统代理已打开"
+        case .failed:  return "系统代理异常"
+        case .off:     return "系统代理已关闭"
         }
     }
 }
@@ -354,30 +335,666 @@ func menuContentWidth(nameW: CGFloat) -> CGFloat {
     return stops.last?.location ?? 0
 }
 
-/// 标题行视图：logo + NetSpeed，右侧「退出」胶囊按钮。
-/// 这是菜单里唯一的自定义视图——原生菜单项无法把控件贴到最右缘。
-/// VPN 开关胶囊：文字「VPN」+ 状态圆点，点击切换 VPN 开/关。
-/// 三种状态：绿 = 运行中、红 = 运行失败、灰 = 未打开。
-final class VpnSwitchButton: NSButton {
-    var status: VpnStatus = .off {
-        didSet {
-            toolTip = status.switchToolTip
-            needsDisplay = true
+// MARK: - 标题行图标（使用设计稿原始矢量路径绘制，居中且不受缩放影响）
+
+enum HeaderIconKind {
+    case update, vpn, launch, exit
+}
+
+private enum IconElement {
+    case moveTo(NSPoint)
+    case lineTo(NSPoint)
+    case curveTo(NSPoint, NSPoint, NSPoint)
+    case close
+}
+
+private struct HeaderIconShape {
+    let kind: HeaderIconKind
+    let viewBox: CGSize
+    let elements: [IconElement]
+
+    static let all: [HeaderIconKind: HeaderIconShape] = [
+        .update: HeaderIconShape(kind: .update, viewBox: CGSize(width: 15.5, height: 19.5), elements: [
+            .moveTo(NSPoint(x: 15.5000, y: 0.7500)),
+            .curveTo(NSPoint(x: 15.5000, y: 0.3358), NSPoint(x: 15.1642, y: 0.0000), NSPoint(x: 14.7500, y: 0.0000)),
+            .lineTo(NSPoint(x: 0.7500, y: 0.0000)),
+            .curveTo(NSPoint(x: 0.3358, y: 0.0000), NSPoint(x: 0.0000, y: 0.3358), NSPoint(x: 0.0000, y: 0.7500)),
+            .curveTo(NSPoint(x: 0.0000, y: 1.1642), NSPoint(x: 0.3358, y: 1.5000), NSPoint(x: 0.7500, y: 1.5000)),
+            .lineTo(NSPoint(x: 14.7500, y: 1.5000)),
+            .curveTo(NSPoint(x: 15.1642, y: 1.5000), NSPoint(x: 15.5000, y: 1.1642), NSPoint(x: 15.5000, y: 0.7500)),
+            .close,
+            .moveTo(NSPoint(x: 9.5918, y: 18.7188)),
+            .curveTo(NSPoint(x: 10.1260, y: 18.2763), NSPoint(x: 10.7171, y: 17.6308), NSPoint(x: 11.4326, y: 16.8447)),
+            .curveTo(NSPoint(x: 12.1065, y: 16.1044), NSPoint(x: 12.6679, y: 15.4899), NSPoint(x: 13.0186, y: 14.9785)),
+            .curveTo(NSPoint(x: 13.3565, y: 14.4856), NSPoint(x: 13.6695, y: 13.8476), NSPoint(x: 13.3994, y: 13.1582)),
+            .curveTo(NSPoint(x: 13.3842, y: 13.1193), NSPoint(x: 13.3675, y: 13.0808), NSPoint(x: 13.3496, y: 13.0430)),
+            .curveTo(NSPoint(x: 13.0530, y: 12.4156), NSPoint(x: 12.4415, y: 12.1980), NSPoint(x: 11.8945, y: 12.1045)),
+            .curveTo(NSPoint(x: 11.5110, y: 12.0389), NSPoint(x: 11.0407, y: 12.0168), NSPoint(x: 10.5010, y: 12.0078)),
+            .lineTo(NSPoint(x: 10.5010, y: 6.2500)),
+            .curveTo(NSPoint(x: 10.5010, y: 5.8334), NSPoint(x: 10.5069, y: 5.4781), NSPoint(x: 10.4238, y: 5.1680)),
+            .curveTo(NSPoint(x: 10.2158, y: 4.3916), NSPoint(x: 9.6094, y: 3.7843), NSPoint(x: 8.8330, y: 3.5762)),
+            .curveTo(NSPoint(x: 8.5230, y: 3.4932), NSPoint(x: 8.1674, y: 3.5000), NSPoint(x: 7.7510, y: 3.5000)),
+            .curveTo(NSPoint(x: 7.3346, y: 3.5000), NSPoint(x: 6.9790, y: 3.4932), NSPoint(x: 6.6689, y: 3.5762)),
+            .curveTo(NSPoint(x: 5.8925, y: 3.7842), NSPoint(x: 5.2852, y: 4.3915), NSPoint(x: 5.0771, y: 5.1680)),
+            .curveTo(NSPoint(x: 4.9942, y: 5.4780), NSPoint(x: 5.0010, y: 5.8335), NSPoint(x: 5.0010, y: 6.2500)),
+            .lineTo(NSPoint(x: 5.0010, y: 12.0078)),
+            .curveTo(NSPoint(x: 4.4613, y: 12.0168), NSPoint(x: 3.9909, y: 12.0390), NSPoint(x: 3.6074, y: 12.1045)),
+            .curveTo(NSPoint(x: 3.0604, y: 12.1980), NSPoint(x: 2.4490, y: 12.4156), NSPoint(x: 2.1523, y: 13.0430)),
+            .curveTo(NSPoint(x: 2.1345, y: 13.0808), NSPoint(x: 2.1178, y: 13.1193), NSPoint(x: 2.1025, y: 13.1582)),
+            .curveTo(NSPoint(x: 1.8324, y: 13.8477), NSPoint(x: 2.1454, y: 14.4856), NSPoint(x: 2.4834, y: 14.9785)),
+            .curveTo(NSPoint(x: 2.8341, y: 15.4899), NSPoint(x: 3.3955, y: 16.1044), NSPoint(x: 4.0693, y: 16.8447)),
+            .curveTo(NSPoint(x: 4.7848, y: 17.6309), NSPoint(x: 5.3759, y: 18.2763), NSPoint(x: 5.9102, y: 18.7188)),
+            .curveTo(NSPoint(x: 6.4579, y: 19.1723), NSPoint(x: 7.0389, y: 19.4927), NSPoint(x: 7.7432, y: 19.5000)),
+            .lineTo(NSPoint(x: 7.7588, y: 19.5000)),
+            .curveTo(NSPoint(x: 8.4630, y: 19.4926), NSPoint(x: 9.0440, y: 19.1723), NSPoint(x: 9.5918, y: 18.7188)),
+            .close,
+            .moveTo(NSPoint(x: 6.8672, y: 17.5635)),
+            .curveTo(NSPoint(x: 6.4324, y: 17.2034), NSPoint(x: 5.9194, y: 16.6487), NSPoint(x: 5.1787, y: 15.8350)),
+            .curveTo(NSPoint(x: 4.4722, y: 15.0587), NSPoint(x: 3.9985, y: 14.5350), NSPoint(x: 3.7207, y: 14.1299)),
+            .curveTo(NSPoint(x: 3.5849, y: 13.9318), NSPoint(x: 3.5287, y: 13.8081), NSPoint(x: 3.5088, y: 13.7373)),
+            .curveTo(NSPoint(x: 3.5032, y: 13.7175), NSPoint(x: 3.5015, y: 13.7052), NSPoint(x: 3.5010, y: 13.6992)),
+            .curveTo(NSPoint(x: 3.5020, y: 13.6967), NSPoint(x: 3.5028, y: 13.6939), NSPoint(x: 3.5039, y: 13.6914)),
+            .curveTo(NSPoint(x: 3.5072, y: 13.6890), NSPoint(x: 3.5130, y: 13.6854), NSPoint(x: 3.5215, y: 13.6807)),
+            .curveTo(NSPoint(x: 3.5665, y: 13.6554), NSPoint(x: 3.6656, y: 13.6163), NSPoint(x: 3.8603, y: 13.5830)),
+            .curveTo(NSPoint(x: 4.2626, y: 13.5143), NSPoint(x: 4.8569, y: 13.5014), NSPoint(x: 5.7520, y: 13.5000)),
+            .curveTo(NSPoint(x: 6.1656, y: 13.4992), NSPoint(x: 6.5010, y: 13.1637), NSPoint(x: 6.5010, y: 12.7500)),
+            .lineTo(NSPoint(x: 6.5010, y: 6.2500)),
+            .curveTo(NSPoint(x: 6.5010, y: 5.7368), NSPoint(x: 6.5073, y: 5.6270), NSPoint(x: 6.5264, y: 5.5557)),
+            .curveTo(NSPoint(x: 6.5958, y: 5.2970), NSPoint(x: 6.7980, y: 5.0948), NSPoint(x: 7.0566, y: 5.0254)),
+            .curveTo(NSPoint(x: 7.1280, y: 5.0063), NSPoint(x: 7.2383, y: 5.0000), NSPoint(x: 7.7510, y: 5.0000)),
+            .curveTo(NSPoint(x: 8.2640, y: 5.0000), NSPoint(x: 8.3740, y: 5.0063), NSPoint(x: 8.4453, y: 5.0254)),
+            .curveTo(NSPoint(x: 8.7039, y: 5.0948), NSPoint(x: 8.9062, y: 5.2971), NSPoint(x: 8.9756, y: 5.5557)),
+            .curveTo(NSPoint(x: 8.9947, y: 5.6270), NSPoint(x: 9.0010, y: 5.7369), NSPoint(x: 9.0010, y: 6.2500)),
+            .lineTo(NSPoint(x: 9.0010, y: 12.7500)),
+            .curveTo(NSPoint(x: 9.0010, y: 13.1638), NSPoint(x: 9.3362, y: 13.4994), NSPoint(x: 9.7500, y: 13.5000)),
+            .curveTo(NSPoint(x: 10.6451, y: 13.5014), NSPoint(x: 11.2393, y: 13.5143), NSPoint(x: 11.6416, y: 13.5830)),
+            .curveTo(NSPoint(x: 11.8365, y: 13.6163), NSPoint(x: 11.9355, y: 13.6554), NSPoint(x: 11.9805, y: 13.6807)),
+            .curveTo(NSPoint(x: 11.9884, y: 13.6852), NSPoint(x: 11.9938, y: 13.6890), NSPoint(x: 11.9971, y: 13.6914)),
+            .curveTo(NSPoint(x: 11.9982, y: 13.6939), NSPoint(x: 11.9989, y: 13.6967), NSPoint(x: 12.0000, y: 13.6992)),
+            .curveTo(NSPoint(x: 11.9994, y: 13.7052), NSPoint(x: 11.9987, y: 13.7176), NSPoint(x: 11.9932, y: 13.7373)),
+            .curveTo(NSPoint(x: 11.9733, y: 13.8081), NSPoint(x: 11.9171, y: 13.9318), NSPoint(x: 11.7812, y: 14.1299)),
+            .curveTo(NSPoint(x: 11.5034, y: 14.5350), NSPoint(x: 11.0297, y: 15.0587), NSPoint(x: 10.3232, y: 15.8350)),
+            .curveTo(NSPoint(x: 9.5826, y: 16.6487), NSPoint(x: 9.0696, y: 17.2034), NSPoint(x: 8.6348, y: 17.5635)),
+            .curveTo(NSPoint(x: 8.2186, y: 17.9081), NSPoint(x: 7.9650, y: 17.9957), NSPoint(x: 7.7510, y: 18.0000)),
+            .curveTo(NSPoint(x: 7.5369, y: 17.9958), NSPoint(x: 7.2834, y: 17.9081), NSPoint(x: 6.8672, y: 17.5635)),
+            .close
+        ]),
+        .vpn: HeaderIconShape(kind: .vpn, viewBox: CGSize(width: 21.5, height: 21.5), elements: [
+            .moveTo(NSPoint(x: 10.7500, y: 21.5000)),
+            .curveTo(NSPoint(x: 16.6780, y: 21.5000), NSPoint(x: 21.5000, y: 16.6780), NSPoint(x: 21.5000, y: 10.7500)),
+            .curveTo(NSPoint(x: 21.5000, y: 4.8220), NSPoint(x: 16.6780, y: 0.0000), NSPoint(x: 10.7500, y: 0.0000)),
+            .curveTo(NSPoint(x: 4.8220, y: 0.0000), NSPoint(x: 0.0000, y: 4.8220), NSPoint(x: 0.0000, y: 10.7500)),
+            .curveTo(NSPoint(x: 0.0000, y: 16.6780), NSPoint(x: 4.8220, y: 21.5000), NSPoint(x: 10.7500, y: 21.5000)),
+            .close,
+            .moveTo(NSPoint(x: 7.7010, y: 13.0000)),
+            .curveTo(NSPoint(x: 7.5740, y: 12.2890), NSPoint(x: 7.5000, y: 11.5370), NSPoint(x: 7.5000, y: 10.7500)),
+            .curveTo(NSPoint(x: 7.5000, y: 9.9630), NSPoint(x: 7.5740, y: 9.2110), NSPoint(x: 7.7010, y: 8.5000)),
+            .lineTo(NSPoint(x: 13.7990, y: 8.5000)),
+            .curveTo(NSPoint(x: 13.9260, y: 9.2110), NSPoint(x: 14.0000, y: 9.9630), NSPoint(x: 14.0000, y: 10.7500)),
+            .curveTo(NSPoint(x: 14.0000, y: 11.5370), NSPoint(x: 13.9260, y: 12.2890), NSPoint(x: 13.7990, y: 13.0000)),
+            .lineTo(NSPoint(x: 7.7010, y: 13.0000)),
+            .close,
+            .moveTo(NSPoint(x: 1.7770, y: 13.0000)),
+            .curveTo(NSPoint(x: 1.5960, y: 12.2800), NSPoint(x: 1.5000, y: 11.5260), NSPoint(x: 1.5000, y: 10.7500)),
+            .curveTo(NSPoint(x: 1.5000, y: 9.9740), NSPoint(x: 1.5960, y: 9.2200), NSPoint(x: 1.7770, y: 8.5000)),
+            .lineTo(NSPoint(x: 6.1760, y: 8.5000)),
+            .curveTo(NSPoint(x: 6.0640, y: 9.2140), NSPoint(x: 6.0000, y: 9.9650), NSPoint(x: 6.0000, y: 10.7500)),
+            .curveTo(NSPoint(x: 6.0000, y: 11.5350), NSPoint(x: 6.0640, y: 12.2860), NSPoint(x: 6.1760, y: 13.0000)),
+            .lineTo(NSPoint(x: 1.7770, y: 13.0000)),
+            .close,
+            .moveTo(NSPoint(x: 15.3250, y: 13.0000)),
+            .curveTo(NSPoint(x: 15.4370, y: 12.2860), NSPoint(x: 15.5010, y: 11.5350), NSPoint(x: 15.5010, y: 10.7500)),
+            .curveTo(NSPoint(x: 15.5010, y: 9.9650), NSPoint(x: 15.4370, y: 9.2140), NSPoint(x: 15.3250, y: 8.5000)),
+            .lineTo(NSPoint(x: 19.7230, y: 8.5000)),
+            .curveTo(NSPoint(x: 19.9040, y: 9.2200), NSPoint(x: 20.0000, y: 9.9740), NSPoint(x: 20.0000, y: 10.7500)),
+            .curveTo(NSPoint(x: 20.0000, y: 11.5260), NSPoint(x: 19.9040, y: 12.2800), NSPoint(x: 19.7230, y: 13.0000)),
+            .lineTo(NSPoint(x: 15.3250, y: 13.0000)),
+            .close,
+            .moveTo(NSPoint(x: 6.4930, y: 7.0000)),
+            .lineTo(NSPoint(x: 2.2950, y: 7.0000)),
+            .curveTo(NSPoint(x: 3.5120, y: 4.2660), NSPoint(x: 6.0180, y: 2.2270), NSPoint(x: 9.0360, y: 1.6590)),
+            .curveTo(NSPoint(x: 8.1950, y: 2.8280), NSPoint(x: 7.1120, y: 4.6630), NSPoint(x: 6.4930, y: 7.0000)),
+            .close,
+            .moveTo(NSPoint(x: 6.4920, y: 14.5000)),
+            .curveTo(NSPoint(x: 7.1110, y: 16.8370), NSPoint(x: 8.1940, y: 18.6710), NSPoint(x: 9.0350, y: 19.8410)),
+            .curveTo(NSPoint(x: 6.0170, y: 19.2720), NSPoint(x: 3.5120, y: 17.2340), NSPoint(x: 2.2950, y: 14.5000)),
+            .lineTo(NSPoint(x: 6.4920, y: 14.5000)),
+            .close,
+            .moveTo(NSPoint(x: 12.4660, y: 19.8400)),
+            .curveTo(NSPoint(x: 13.3060, y: 18.6710), NSPoint(x: 14.3890, y: 16.8370), NSPoint(x: 15.0080, y: 14.5000)),
+            .lineTo(NSPoint(x: 19.2050, y: 14.5000)),
+            .curveTo(NSPoint(x: 17.9880, y: 17.2330), NSPoint(x: 15.4830, y: 19.2720), NSPoint(x: 12.4660, y: 19.8400)),
+            .close,
+            .moveTo(NSPoint(x: 19.2050, y: 7.0000)),
+            .lineTo(NSPoint(x: 15.0080, y: 7.0000)),
+            .curveTo(NSPoint(x: 14.3890, y: 4.6630), NSPoint(x: 13.3070, y: 2.8290), NSPoint(x: 12.4660, y: 1.6600)),
+            .curveTo(NSPoint(x: 15.4830, y: 2.2280), NSPoint(x: 17.9880, y: 4.2670), NSPoint(x: 19.2050, y: 7.0000)),
+            .close,
+            .moveTo(NSPoint(x: 13.4410, y: 14.5000)),
+            .curveTo(NSPoint(x: 12.7160, y: 16.9220), NSPoint(x: 11.4610, y: 18.7220), NSPoint(x: 10.7500, y: 19.6070)),
+            .curveTo(NSPoint(x: 10.0390, y: 18.7220), NSPoint(x: 8.7840, y: 16.9220), NSPoint(x: 8.0590, y: 14.5000)),
+            .lineTo(NSPoint(x: 13.4410, y: 14.5000)),
+            .close,
+            .moveTo(NSPoint(x: 13.4410, y: 7.0000)),
+            .lineTo(NSPoint(x: 8.0590, y: 7.0000)),
+            .curveTo(NSPoint(x: 8.7840, y: 4.5780), NSPoint(x: 10.0390, y: 2.7790), NSPoint(x: 10.7500, y: 1.8930)),
+            .curveTo(NSPoint(x: 11.4610, y: 2.7780), NSPoint(x: 12.7160, y: 4.5780), NSPoint(x: 13.4410, y: 7.0000)),
+            .close
+        ]),
+        .launch: HeaderIconShape(kind: .launch, viewBox: CGSize(width: 21.5, height: 19.5), elements: [
+            .moveTo(NSPoint(x: 12.0000, y: 4.0000)),
+            .lineTo(NSPoint(x: 12.0000, y: 2.2500)),
+            .curveTo(NSPoint(x: 12.0000, y: 1.8400), NSPoint(x: 12.3400, y: 1.5000), NSPoint(x: 12.7500, y: 1.5000)),
+            .lineTo(NSPoint(x: 14.7500, y: 1.5000)),
+            .curveTo(NSPoint(x: 15.1600, y: 1.5000), NSPoint(x: 15.5000, y: 1.1600), NSPoint(x: 15.5000, y: 0.7500)),
+            .curveTo(NSPoint(x: 15.5000, y: 0.3400), NSPoint(x: 15.1600, y: 0.0000), NSPoint(x: 14.7500, y: 0.0000)),
+            .lineTo(NSPoint(x: 6.7500, y: 0.0000)),
+            .curveTo(NSPoint(x: 6.3400, y: 0.0000), NSPoint(x: 6.0000, y: 0.3400), NSPoint(x: 6.0000, y: 0.7500)),
+            .curveTo(NSPoint(x: 6.0000, y: 1.1600), NSPoint(x: 6.3400, y: 1.5000), NSPoint(x: 6.7500, y: 1.5000)),
+            .lineTo(NSPoint(x: 8.7500, y: 1.5000)),
+            .curveTo(NSPoint(x: 9.1600, y: 1.5000), NSPoint(x: 9.5000, y: 1.8400), NSPoint(x: 9.5000, y: 2.2500)),
+            .lineTo(NSPoint(x: 9.5000, y: 4.0000)),
+            .lineTo(NSPoint(x: 6.7500, y: 4.0000)),
+            .curveTo(NSPoint(x: 3.8101, y: 4.0000), NSPoint(x: 2.2000, y: 4.0000), NSPoint(x: 1.1000, y: 5.1000)),
+            .curveTo(NSPoint(x: 0.0000, y: 6.2000), NSPoint(x: 0.0000, y: 7.7200), NSPoint(x: 0.0000, y: 10.7500)),
+            .lineTo(NSPoint(x: 0.0000, y: 12.7500)),
+            .curveTo(NSPoint(x: 0.0000, y: 15.7800), NSPoint(x: 0.0000, y: 17.3000), NSPoint(x: 1.1000, y: 18.4000)),
+            .curveTo(NSPoint(x: 2.2000, y: 19.5000), NSPoint(x: 3.8199, y: 19.5000), NSPoint(x: 6.7498, y: 19.5000)),
+            .lineTo(NSPoint(x: 14.7500, y: 19.5000)),
+            .curveTo(NSPoint(x: 17.6899, y: 19.5000), NSPoint(x: 19.3000, y: 19.5000), NSPoint(x: 20.4000, y: 18.4000)),
+            .curveTo(NSPoint(x: 21.5000, y: 17.3000), NSPoint(x: 21.5000, y: 15.7800), NSPoint(x: 21.5000, y: 12.7500)),
+            .lineTo(NSPoint(x: 21.5000, y: 10.7500)),
+            .curveTo(NSPoint(x: 21.5000, y: 7.7200), NSPoint(x: 21.5000, y: 6.2000), NSPoint(x: 20.4000, y: 5.1000)),
+            .curveTo(NSPoint(x: 19.3000, y: 4.0000), NSPoint(x: 17.6799, y: 4.0000), NSPoint(x: 14.7500, y: 4.0000)),
+            .lineTo(NSPoint(x: 12.0000, y: 4.0000)),
+            .close,
+            .moveTo(NSPoint(x: 19.3400, y: 6.1600)),
+            .curveTo(NSPoint(x: 20.0000, y: 6.8200), NSPoint(x: 20.0000, y: 8.1300), NSPoint(x: 20.0000, y: 10.7500)),
+            .lineTo(NSPoint(x: 20.0000, y: 12.7500)),
+            .curveTo(NSPoint(x: 20.0000, y: 15.3700), NSPoint(x: 20.0000, y: 16.6800), NSPoint(x: 19.3400, y: 17.3400)),
+            .curveTo(NSPoint(x: 18.6800, y: 18.0000), NSPoint(x: 17.3700, y: 18.0000), NSPoint(x: 14.7500, y: 18.0000)),
+            .lineTo(NSPoint(x: 6.7500, y: 18.0000)),
+            .curveTo(NSPoint(x: 4.1300, y: 18.0000), NSPoint(x: 2.8200, y: 18.0000), NSPoint(x: 2.1600, y: 17.3400)),
+            .curveTo(NSPoint(x: 1.5000, y: 16.6800), NSPoint(x: 1.5000, y: 15.3700), NSPoint(x: 1.5000, y: 12.7500)),
+            .lineTo(NSPoint(x: 1.5000, y: 10.7500)),
+            .curveTo(NSPoint(x: 1.5000, y: 8.1300), NSPoint(x: 1.5000, y: 6.8200), NSPoint(x: 2.1600, y: 6.1600)),
+            .curveTo(NSPoint(x: 2.8200, y: 5.5000), NSPoint(x: 4.1300, y: 5.5000), NSPoint(x: 6.7500, y: 5.5000)),
+            .lineTo(NSPoint(x: 10.2500, y: 5.5000)),
+            .lineTo(NSPoint(x: 11.2500, y: 5.5000)),
+            .lineTo(NSPoint(x: 14.7500, y: 5.5000)),
+            .curveTo(NSPoint(x: 17.3700, y: 5.5000), NSPoint(x: 18.6800, y: 5.5000), NSPoint(x: 19.3400, y: 6.1600)),
+            .close,
+            .moveTo(NSPoint(x: 13.7500, y: 7.5000)),
+            .curveTo(NSPoint(x: 14.1600, y: 7.5000), NSPoint(x: 14.5000, y: 7.8400), NSPoint(x: 14.5000, y: 8.2500)),
+            .curveTo(NSPoint(x: 14.5000, y: 9.5700), NSPoint(x: 13.8100, y: 10.7300), NSPoint(x: 12.7800, y: 11.4000)),
+            .curveTo(NSPoint(x: 13.2300, y: 11.8900), NSPoint(x: 13.5000, y: 12.5400), NSPoint(x: 13.5000, y: 13.2500)),
+            .curveTo(NSPoint(x: 13.5000, y: 14.7700), NSPoint(x: 12.2700, y: 16.0000), NSPoint(x: 10.7500, y: 16.0000)),
+            .curveTo(NSPoint(x: 9.2300, y: 16.0000), NSPoint(x: 8.0000, y: 14.7700), NSPoint(x: 8.0000, y: 13.2500)),
+            .curveTo(NSPoint(x: 8.0000, y: 12.5400), NSPoint(x: 8.2700, y: 11.8900), NSPoint(x: 8.7200, y: 11.4000)),
+            .curveTo(NSPoint(x: 7.6800, y: 10.7300), NSPoint(x: 7.0000, y: 9.5700), NSPoint(x: 7.0000, y: 8.2500)),
+            .curveTo(NSPoint(x: 7.0000, y: 7.8400), NSPoint(x: 7.3400, y: 7.5000), NSPoint(x: 7.7500, y: 7.5000)),
+            .curveTo(NSPoint(x: 8.1600, y: 7.5000), NSPoint(x: 8.5000, y: 7.8400), NSPoint(x: 8.5000, y: 8.2500)),
+            .curveTo(NSPoint(x: 8.5000, y: 9.4900), NSPoint(x: 9.5100, y: 10.5000), NSPoint(x: 10.7500, y: 10.5000)),
+            .curveTo(NSPoint(x: 11.9900, y: 10.5000), NSPoint(x: 13.0000, y: 9.4900), NSPoint(x: 13.0000, y: 8.2500)),
+            .curveTo(NSPoint(x: 13.0000, y: 7.8400), NSPoint(x: 13.3400, y: 7.5000), NSPoint(x: 13.7500, y: 7.5000)),
+            .close,
+            .moveTo(NSPoint(x: 10.7500, y: 14.5000)),
+            .curveTo(NSPoint(x: 11.4400, y: 14.5000), NSPoint(x: 12.0000, y: 13.9400), NSPoint(x: 12.0000, y: 13.2500)),
+            .curveTo(NSPoint(x: 12.0000, y: 12.5600), NSPoint(x: 11.4400, y: 12.0000), NSPoint(x: 10.7500, y: 12.0000)),
+            .curveTo(NSPoint(x: 10.0600, y: 12.0000), NSPoint(x: 9.5000, y: 12.5600), NSPoint(x: 9.5000, y: 13.2500)),
+            .curveTo(NSPoint(x: 9.5000, y: 13.9400), NSPoint(x: 10.0600, y: 14.5000), NSPoint(x: 10.7500, y: 14.5000)),
+            .close
+        ]),
+        .exit: HeaderIconShape(kind: .exit, viewBox: CGSize(width: 19.4799, height: 19.5001), elements: [
+            .moveTo(NSPoint(x: 9.7500, y: 11.0001)),
+            .curveTo(NSPoint(x: 10.1600, y: 11.0001), NSPoint(x: 10.5000, y: 11.3401), NSPoint(x: 10.5000, y: 11.7501)),
+            .lineTo(NSPoint(x: 10.5000, y: 18.7501)),
+            .curveTo(NSPoint(x: 10.5000, y: 19.1601), NSPoint(x: 10.1600, y: 19.5001), NSPoint(x: 9.7500, y: 19.5001)),
+            .curveTo(NSPoint(x: 9.3400, y: 19.5001), NSPoint(x: 9.0000, y: 19.1601), NSPoint(x: 9.0000, y: 18.7501)),
+            .lineTo(NSPoint(x: 9.0000, y: 11.7501)),
+            .curveTo(NSPoint(x: 9.0000, y: 11.3401), NSPoint(x: 9.3400, y: 11.0001), NSPoint(x: 9.7500, y: 11.0001)),
+            .close,
+            .moveTo(NSPoint(x: 9.7400, y: 0.0000)),
+            .curveTo(NSPoint(x: 15.1154, y: 0.0054), NSPoint(x: 19.4799, y: 4.3733), NSPoint(x: 19.4799, y: 9.7500)),
+            .curveTo(NSPoint(x: 19.4799, y: 13.4100), NSPoint(x: 17.4600, y: 16.7299), NSPoint(x: 14.2100, y: 18.4199)),
+            .curveTo(NSPoint(x: 13.8400, y: 18.6099), NSPoint(x: 13.3900, y: 18.4699), NSPoint(x: 13.2000, y: 18.0999)),
+            .curveTo(NSPoint(x: 13.0100, y: 17.7299), NSPoint(x: 13.1500, y: 17.2799), NSPoint(x: 13.5200, y: 17.0899)),
+            .curveTo(NSPoint(x: 16.2800, y: 15.6599), NSPoint(x: 17.9900, y: 12.8500), NSPoint(x: 17.9900, y: 9.7600)),
+            .curveTo(NSPoint(x: 17.9900, y: 5.2100), NSPoint(x: 14.2900, y: 1.5100), NSPoint(x: 9.7400, y: 1.5100)),
+            .curveTo(NSPoint(x: 5.1900, y: 1.5100), NSPoint(x: 1.4900, y: 5.2100), NSPoint(x: 1.4900, y: 9.7600)),
+            .curveTo(NSPoint(x: 1.4900, y: 12.8500), NSPoint(x: 3.2100, y: 15.6599), NSPoint(x: 5.9600, y: 17.0899)),
+            .curveTo(NSPoint(x: 6.3300, y: 17.2799), NSPoint(x: 6.4700, y: 17.7299), NSPoint(x: 6.2800, y: 18.0999)),
+            .curveTo(NSPoint(x: 6.0900, y: 18.4699), NSPoint(x: 5.6400, y: 18.6099), NSPoint(x: 5.2700, y: 18.4199)),
+            .curveTo(NSPoint(x: 2.0200, y: 16.7299), NSPoint(x: 0.0000, y: 13.4100), NSPoint(x: 0.0000, y: 9.7500)),
+            .curveTo(NSPoint(x: 0.0000, y: 4.3733), NSPoint(x: 4.3646, y: 0.0054), NSPoint(x: 9.7400, y: 0.0000)),
+            .close,
+            .moveTo(NSPoint(x: 9.7299, y: 0.0000)),
+            .lineTo(NSPoint(x: 9.7500, y: 0.0000)),
+            .curveTo(NSPoint(x: 9.7466, y: 0.0000), NSPoint(x: 9.7433, y: 0.0000), NSPoint(x: 9.7400, y: 0.0000)),
+            .curveTo(NSPoint(x: 9.7366, y: 0.0000), NSPoint(x: 9.7333, y: 0.0000), NSPoint(x: 9.7299, y: 0.0000)),
+            .close
+        ])
+    ]
+
+    func makePath() -> NSBezierPath {
+        let path = NSBezierPath()
+        for el in elements {
+            switch el {
+            case .moveTo(let p): path.move(to: p)
+            case .lineTo(let p): path.line(to: p)
+            case .curveTo(let p1, let p2, let p3): path.curve(to: p3, controlPoint1: p1, controlPoint2: p2)
+            case .close: path.close()
+            }
+        }
+        return path
+    }
+}
+
+// MARK: - 开机自动登录（ServiceManagement，系统原生登录项，无需辅助功能权限）
+
+enum LaunchAtLogin {
+    private static let legacyBundleID = "com.weiwei.netspeed"
+
+    static var isEnabled: Bool {
+        if #available(macOS 13.0, *) {
+            return SMAppService.mainApp.status == .enabled
+        } else {
+            return legacyDefaultsEnabled()
         }
     }
+
+    private static func legacyDefaultsEnabled() -> Bool {
+        // macOS 12 回退：用 SMLoginItem / LSSharedFileList 均较旧，这里统一通过 AppleScript 设置「登录项」
+        let script = "tell application \"System Events\" to get the name of every login item"
+        guard let appleScript = NSAppleScript(source: script) else { return false }
+        var err: NSDictionary?
+        let result = appleScript.executeAndReturnError(&err)
+        if err != nil { return false }
+        return result.stringValue?.contains("NetSpeed") ?? false
+    }
+
+    @discardableResult
+    static func toggle() -> (ok: Bool, enabled: Bool, needsApproval: Bool) {
+        if #available(macOS 13.0, *) {
+            let service = SMAppService.mainApp
+            do {
+                if service.status == .enabled {
+                    try service.unregister()
+                } else {
+                    try service.register()
+                }
+            } catch {
+                return (false, service.status == .enabled, service.status == .requiresApproval)
+            }
+            return (true, service.status == .enabled, service.status == .requiresApproval)
+        } else {
+            // macOS 12：通过系统事件添加/移除登录项
+            let add = !legacyDefaultsEnabled()
+            let bundlePath = Bundle.main.bundleURL.path
+            let script: String
+            if add {
+                script = "tell application \"System Events\" to make login item at end with properties {path:\"\(bundlePath)\", hidden:false}"
+            } else {
+                script = "tell application \"System Events\" to delete (every login item whose name contains \"NetSpeed\")"
+            }
+            var err: NSDictionary?
+            NSAppleScript(source: script)?.executeAndReturnError(&err)
+            return (err == nil, legacyDefaultsEnabled(), false)
+        }
+    }
+
+    static func openLoginItemsSettings() {
+        if #available(macOS 13.0, *) {
+            SMAppService.openSystemSettingsLoginItems()
+        } else {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preferences.users")!)
+        }
+    }
+}
+
+// MARK: - 手动更新管理器（纯手动触发，零后台自动轮询）
+
+enum UpdateState {
+    /// 初始/已是最新（点击检查更新）
+    case idle
+    case checking
+    case downloading(progress: Double)
+    case upToDate
+    /// 发现新版但未下载（点击下载更新）
+    case available(version: String, zipURL: URL, sha256: String?)
+    /// 已下载待重启（点击重启并安装更新）
+    case readyToInstall(version: String, appBundle: URL)
+    /// 检查或下载失败（点击重试）
+    case failed(message: String)
+
+    var dotColor: NSColor? {
+        switch self {
+        case .available, .readyToInstall, .downloading: return NSColor.systemBlue
+        case .idle, .checking, .upToDate, .failed: return nil
+        }
+    }
+
+    var toolTip: String {
+        switch self {
+        case .idle: return "点击可检查更新"
+        case .upToDate: return "当前已是最新版本（点击重新检查）"
+        case .checking: return "正在检查更新…"
+        case .downloading(let p): return String(format: "正在下载更新… %.0f%%", p * 100)
+        case .available(let v, _, _): return "立即下载更新 (v\(v))"
+        case .readyToInstall(let v, _): return "重启应用更新 (v\(v))"
+        case .failed(let m): return "检查/下载失败：\(m)（点击重试）"
+        }
+    }
+}
+
+final class UpdateManager: NSObject {
+    static let shared = UpdateManager()
+
+    private(set) var state: UpdateState = .idle {
+        didSet { onStateChange?(state) }
+    }
+    var onStateChange: ((UpdateState) -> Void)?
+    private var checkTask: URLSessionDataTask?
+    private var downloadTask: URLSessionDownloadTask?
+    private var expectedSHA256: String?
+    private var targetVersion: String = ""
+
+    /// 懒加载：只有用户真正点击检查/下载更新时才创建网络会话，平时零网络会话开销
+    private lazy var session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 600
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
+
+    private override init() { super.init() }
+
+    func debugSetState(_ newState: UpdateState) {
+        state = newState
+    }
+
+    /// 当前运行版本（去 v 前缀）
+    var currentVersion: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.0"
+    }
+
+    /// 点击更新按钮的唯一入口：按当前状态分发到 检查 / 下载 / 重启安装
+    func handleClick() {
+        switch state {
+        case .idle, .failed, .upToDate:
+            checkForUpdate()
+        case .available(let version, let zipURL, let sha256):
+            startDownload(version: version, zipURL: zipURL, sha256: sha256)
+        case .readyToInstall(_, let appBundle):
+            installAndRelaunch(stagedApp: appBundle)
+        case .checking, .downloading:
+            break // 进行中忽略重复点击
+        }
+    }
+
+    // MARK: 1. 检查更新（仅在用户点击时执行）
+
+    func checkForUpdate() {
+        if case .checking = state { return }
+        state = .checking
+        let url = URL(string: "https://api.github.com/repos/hooweiwei/NetSpeed/releases/latest")!
+        var req = URLRequest(url: url)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("NetSpeed/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        checkTask = session.dataTask(with: req) { [weak self] data, resp, err in
+            guard let self else { return }
+            if let err {
+                DispatchQueue.main.async { self.state = .failed(message: err.localizedDescription) }
+                return
+            }
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200, let data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let tag = json["tag_name"] as? String else {
+                DispatchQueue.main.async { self.state = .failed(message: "无法读取 GitHub Release") }
+                return
+            }
+            let remoteVer = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+            let assets = (json["assets"] as? [[String: Any]]) ?? []
+
+            // 比较语义化版本号
+            if !self.isVersion(remoteVer, newerThan: self.currentVersion) {
+                DispatchQueue.main.async {
+                    self.state = .upToDate
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                        if case .upToDate = self.state { self.state = .idle }
+                    }
+                }
+                return
+            }
+
+            let arch = self.currentArch()
+            let zipName = "NetSpeed-\(remoteVer)-\(arch).zip"
+            let zipAsset = assets.first(where: { ($0["name"] as? String) == zipName })
+            guard let zipURLStr = zipAsset?["browser_download_url"] as? String,
+                  let zipURL = URL(string: zipURLStr) else {
+                DispatchQueue.main.async { self.state = .failed(message: "找不到 \(arch) 安装包") }
+                return
+            }
+
+            // 若已下载过同一版本并缓存完好，直接复用进入 readyToInstall
+            if let cached = self.findCachedBundle(version: remoteVer) {
+                DispatchQueue.main.async { self.state = .readyToInstall(version: remoteVer, appBundle: cached) }
+                return
+            }
+
+            // 查找 SHA256SUMS.txt 校验值（可选增强，不阻塞主流程）
+            let sumsURL = (assets.first(where: { ($0["name"] as? String) == "SHA256SUMS.txt" })?["browser_download_url"] as? String)
+                .flatMap { URL(string: $0) }
+            self.fetchExpectedSHA256(sumsURL: sumsURL, zipName: zipName) { sha in
+                DispatchQueue.main.async {
+                    self.expectedSHA256 = sha
+                    self.state = .available(version: remoteVer, zipURL: zipURL, sha256: sha)
+                }
+            }
+        }
+        checkTask?.resume()
+    }
+
+    /// 对比语义化版本号（如 1.6.1 > 1.6）
+    private func isVersion(_ remote: String, newerThan local: String) -> Bool {
+        let r = remote.split(separator: ".").map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
+        let l = local.split(separator: ".").map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
+        for i in 0..<max(r.count, l.count) {
+            let rv = i < r.count ? r[i] : 0
+            let lv = i < l.count ? l[i] : 0
+            if rv != lv { return rv > lv }
+        }
+        return false
+    }
+
+    private func currentArch() -> String {
+        #if arch(arm64)
+        return "arm64"
+        #else
+        return "x86_64"
+        #endif
+    }
+
+    // MARK: 2. 下载与 SHA256 校验
+
+    private func fetchExpectedSHA256(sumsURL: URL?, zipName: String, completion: @escaping (String?) -> Void) {
+        guard let sumsURL else { completion(nil); return }
+        session.dataTask(with: sumsURL) { data, _, _ in
+            guard let data, let text = String(data: data, encoding: .utf8) else { completion(nil); return }
+            for line in text.split(whereSeparator: \.isNewline) {
+                let parts = line.split(whereSeparator: { $0.isWhitespace })
+                if parts.count >= 2 {
+                    let name = String(parts[1]).trimmingCharacters(in: CharacterSet(charactersIn: "*"))
+                    if name == zipName { completion(String(parts[0]).lowercased()); return }
+                }
+            }
+            completion(nil)
+        }.resume()
+    }
+
+    private func startDownload(version: String, zipURL: URL, sha256: String?) {
+        downloadTask?.cancel()
+        state = .downloading(progress: 0)
+        targetVersion = version
+
+        let task = session.downloadTask(with: zipURL) { [weak self] tempURL, resp, err in
+            guard let self else { return }
+            if let err {
+                DispatchQueue.main.async { self.state = .failed(message: err.localizedDescription) }
+                return
+            }
+            guard let tempURL, let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                DispatchQueue.main.async { self.state = .failed(message: "下载响应异常") }
+                return
+            }
+
+            do {
+                // 校验 SHA256（若有）
+                if let sha256, !sha256.isEmpty {
+                    let digest = try Data(contentsOf: tempURL, options: .mappedIfSafe).withUnsafeBytes {
+                        SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined()
+                    }
+                    guard digest.lowercased() == sha256.lowercased() else {
+                        throw NSError(domain: "NetSpeedUpdate", code: 1, userInfo: [NSLocalizedDescriptionKey: "SHA256 校验不一致"])
+                    }
+                }
+
+                let fm = FileManager.default
+                let cacheDir = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("NetSpeed/Updates/v\(version)", isDirectory: true)
+                try? fm.removeItem(at: cacheDir)
+                try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+
+                // 解压（ditto -x -k 对 macOS zip 资源分支最安全）
+                let zipDest = cacheDir.appendingPathComponent("package.zip")
+                try fm.moveItem(at: tempURL, to: zipDest)
+                let extractDir = cacheDir.appendingPathComponent("extracted", isDirectory: true)
+                try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                proc.arguments = ["-x", "-k", zipDest.path, extractDir.path]
+                try proc.run()
+                proc.waitUntilExit()
+                guard proc.terminationStatus == 0 else {
+                    throw NSError(domain: "NetSpeedUpdate", code: 2, userInfo: [NSLocalizedDescriptionKey: "解压失败"])
+                }
+
+                guard let appBundle = self.findAppBundle(in: extractDir) else {
+                    throw NSError(domain: "NetSpeedUpdate", code: 3, userInfo: [NSLocalizedDescriptionKey: "压缩包内未找到 .app"])
+                }
+
+                DispatchQueue.main.async {
+                    self.state = .readyToInstall(version: version, appBundle: appBundle)
+                }
+            } catch {
+                DispatchQueue.main.async { self.state = .failed(message: error.localizedDescription) }
+            }
+        }
+
+        // 进度观察
+        downloadProgressObservation = task.progress.observe(\.fractionCompleted, options: [.new]) { [weak self] prog, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if case .downloading = self.state {
+                    self.state = .downloading(progress: prog.fractionCompleted)
+                }
+            }
+        }
+        downloadTask = task
+        task.resume()
+    }
+
+    private var downloadProgressObservation: NSKeyValueObservation?
+
+    private func findAppBundle(in dir: URL) -> URL? {
+        let direct = dir.appendingPathComponent("NetSpeed.app")
+        if FileManager.default.fileExists(atPath: direct.path) { return direct }
+        if let subs = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for u in subs where u.pathExtension == "app" { return u }
+        }
+        return nil
+    }
+
+    private func findCachedBundle(version: String) -> URL? {
+        let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("NetSpeed/Updates/v\(version)/extracted", isDirectory: true)
+        return findAppBundle(in: cacheDir)
+    }
+
+    // MARK: 3. 退出、替换并重启
+
+    private func installAndRelaunch(stagedApp: URL) {
+        let currentApp = Bundle.main.bundleURL
+        // 防止在开发编译目录直接运行时把未授权路径覆盖（仍然支持，只要当前运行的是 .app）
+        guard currentApp.pathExtension == "app", FileManager.default.fileExists(atPath: stagedApp.path) else {
+            NSWorkspace.shared.activateFileViewerSelecting([stagedApp])
+            return
+        }
+
+        let pid = ProcessInfo.processInfo.processIdentifier
+        // 外部 shell 脚本：等待本进程退出 -> 替换 .app -> 重新打开
+        let script = """
+        #!/bin/bash
+        PID="$1"
+        SRC="$2"
+        DST="$3"
+        while kill -0 "$PID" 2>/dev/null; do sleep 0.1; done
+        BACKUP="${DST}.bak-$$"
+        /bin/mv "$DST" "$BACKUP" 2>/dev/null
+        if /usr/bin/ditto "$SRC" "$DST"; then
+            /usr/bin/xattr -dr com.apple.quarantine "$DST" 2>/dev/null || true
+            /bin/rm -rf "$BACKUP"
+            /usr/bin/open "$DST"
+        else
+            /bin/mv "$BACKUP" "$DST" 2>/dev/null || true
+            /usr/bin/open "$DST"
+        fi
+        /bin/rm -f "$0"
+        """
+        do {
+            let scriptURL = FileManager.default.temporaryDirectory.appendingPathComponent("netspeed-update-\(UUID().uuidString).sh")
+            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/bin/bash")
+            task.arguments = [scriptURL.path, "\(pid)", stagedApp.path, currentApp.path]
+            task.standardOutput = FileHandle.nullDevice
+            task.standardError = FileHandle.nullDevice
+            try task.run()
+            NSApp.terminate(nil)
+        } catch {
+            state = .failed(message: "启动安装器失败")
+        }
+    }
+}
+
+/// 通用圆角图标按钮：22×22pt 底座（圆角 8.5pt），图标严格居中，状态点压在右上角外框线上。
+final class HeaderIconButton: NSButton {
+    enum DotStyle { case none, blue, green, red, gray }
+
+    var dotStyle: DotStyle = .none { didSet { needsDisplay = true } }
+    var iconKind: HeaderIconKind = .update { didSet { needsDisplay = true } }
     var onClick: (() -> Void)?
+    var tooltipText: String = ""
+
     private var hovered = false
     private var pressed = false
+
+    func setHovered(_ value: Bool) {
+        guard hovered != value else { return }
+        hovered = value
+        needsDisplay = true
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         isBordered = false
         title = ""
-        target = self
-        action = #selector(tapped)
-        toolTip = status.switchToolTip
-        // 与 ExitPillButton 一样走 layer 渲染：否则文字走非图层化路径，
-        // 抗锯齿更重，视觉上「VPN」会比「退出」显粗
         wantsLayer = true
     }
 
@@ -393,147 +1010,225 @@ final class VpnSwitchButton: NSButton {
 
     override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
     override func mouseExited(with event: NSEvent) { hovered = false; pressed = false; needsDisplay = true }
+    override func mouseUp(with event: NSEvent) {
+        pressed = false
+        needsDisplay = true
+        if bounds.contains(convert(event.locationInWindow, from: nil)) {
+            onClick?()
+        }
+    }
     override func mouseDown(with event: NSEvent) {
         pressed = true; needsDisplay = true
-        super.mouseDown(with: event)          // 交给 NSButton 处理点击与 action
-        pressed = false; needsDisplay = true
+    }
+
+    private var dotColor: NSColor? {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        switch dotStyle {
+        case .none: return nil
+        case .blue: return isDark ? NSColor.systemBlue : NSColor(srgbRed: 0.0, green: 0.40, blue: 0.82, alpha: 1)
+        case .green: return isDark ? NSColor.systemGreen : NSColor(srgbRed: 0.15, green: 0.56, blue: 0.19, alpha: 1)
+        case .red: return isDark ? NSColor.systemRed : NSColor(srgbRed: 0.82, green: 0.18, blue: 0.18, alpha: 1)
+        case .gray: return isDark ? NSColor(srgbRed: 0.62, green: 0.63, blue: 0.66, alpha: 1)
+                                 : NSColor(srgbRed: 0.48, green: 0.49, blue: 0.52, alpha: 1)
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let radius = bounds.height / 2
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
-                                xRadius: radius, yRadius: radius)
-        // 与「退出」胶囊按钮同款：默认透明底 + separatorColor 描边；悬停时 controlAccentColor 填充
+        // 底座：常态浅灰微边框；悬停使用 macOS 原生菜单选中蓝底 + 白色图标
+        let radius: CGFloat = 8.5
+        let bgRect = NSRect(x: 0.5, y: 0.5, width: bounds.width - 1, height: bounds.height - 1)
+        let bgPath = NSBezierPath(roundedRect: bgRect, xRadius: radius, yRadius: radius)
         if hovered {
-            NSColor.controlAccentColor.withAlphaComponent(pressed ? 0.75 : 1.0).setFill()
-            path.fill()
+            NSColor.selectedContentBackgroundColor.setFill()
+            bgPath.fill()
         } else {
-            NSColor.clear.setFill()
-            path.fill()
-            NSColor.separatorColor.setStroke()
-            path.lineWidth = 1
-            path.stroke()
+            NSColor.labelColor.withAlphaComponent(0.065).setFill()
+            bgPath.fill()
+            NSColor.separatorColor.withAlphaComponent(0.2).setStroke()
+            bgPath.lineWidth = 0.7
+            bgPath.stroke()
         }
 
-        // 「VPN」+ 圆点作为一组整体水平居中（与「退出」文字居中方式一致）
-        let label = "VPN" as NSString
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: menuHeaderPillFont,
-            .foregroundColor: hovered ? NSColor.white : NSColor.secondaryLabelColor,
-        ]
-        let labelSize = label.size(withAttributes: attrs)
-        let contentW = labelSize.width + menuHeaderVpnPillDotGap + menuHeaderVpnPillDotSize
-        let contentX = (bounds.width - contentW) / 2
-        label.draw(at: NSPoint(x: contentX,
-                               y: (bounds.height - labelSize.height) / 2),
-                   withAttributes: attrs)
+        // 图标：严格几何居中，统一中性色（hover 时略深，不随状态变色）
+        if let shape = HeaderIconShape.all[iconKind] {
+            let targetInk: CGFloat = iconKind == .launch ? 13.5 : 13.0
+            let scale = min(targetInk / shape.viewBox.width, targetInk / shape.viewBox.height)
+            // Pixso 矢量坐标为 y 向下（左上原点），翻转为 AppKit y 向上坐标
+            let flip = NSAffineTransform()
+            flip.translateX(by: 0, yBy: shape.viewBox.height)
+            flip.scaleX(by: 1, yBy: -1)
+            let iconPath = shape.makePath()
+            iconPath.transform(using: flip as AffineTransform)
+            let pathBounds = iconPath.bounds
 
-        // 状态圆点：绿 = 运行中，红 = 运行失败，灰 = 未打开
-        let dotRect = NSRect(x: contentX + labelSize.width + menuHeaderVpnPillDotGap,
-                             y: (bounds.height - menuHeaderVpnPillDotSize) / 2,
-                             width: menuHeaderVpnPillDotSize,
-                             height: menuHeaderVpnPillDotSize)
-        status.dotColor.setFill()
-        NSBezierPath(ovalIn: dotRect).fill()
+            let drawRect = NSRect(
+                x: (bounds.width - pathBounds.width * scale) / 2 - pathBounds.minX * scale,
+                y: (bounds.height - pathBounds.height * scale) / 2 - pathBounds.minY * scale,
+                width: shape.viewBox.width * scale,
+                height: shape.viewBox.height * scale
+            )
+            let transform = NSAffineTransform()
+            transform.translateX(by: drawRect.origin.x, yBy: drawRect.origin.y)
+            transform.scale(by: scale)
+            iconPath.transform(using: transform as AffineTransform)
+
+            let iconColor = hovered ? NSColor.white : NSColor.secondaryLabelColor
+            iconColor.setFill()
+            iconPath.fill()
+        }
+
+        // 右上角状态圆点：压在圆角外框线上（NSButton isFlipped=true，y 向下）
+        if let dc = dotColor {
+            let d: CGFloat = 4.3
+            let r: CGFloat = radius
+            let arcCx = bounds.width - r - 0.5
+            let arcCy = r + 0.5
+            let dotCx = arcCx + r * 0.7071
+            let dotCy = arcCy - r * 0.7071
+            let dotRect = NSRect(x: dotCx - d/2, y: dotCy - d/2, width: d, height: d)
+            dc.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+        }
     }
 
-    @objc private func tapped() { onClick?() }
-
-    /// 胶囊尺寸：与「退出」胶囊等宽（menuHeaderPillWidth）、等高。
-    static func pillSize() -> NSSize {
-        NSSize(width: menuHeaderPillWidth, height: menuHeaderVpnPillHeight)
-    }
+    @objc func tapped() { onClick?() }
 }
 
-/// 标题行视图：logo + NetSpeed，右侧 VPN 开关胶囊 + 「退出」胶囊按钮（最右）。
-/// 这是菜单里唯一的自定义视图——原生菜单项无法把控件贴到最右缘。
+/// 标题行视图：左侧 logo + NetSpeed（精确上下居中），右侧 4 个圆角图标按钮（VPN → 登录启动 → 更新 → 退出）。
 final class MenuHeaderView: NSView {
-    private let titleLabel = NSTextField(labelWithString: "NetSpeed")
-    private let closeButton = ExitPillButton()
-    private let vpnSwitch = VpnSwitchButton()
-    private let onClose: () -> Void
+    private let updateButton = HeaderIconButton()
+    private let launchButton = HeaderIconButton()
+    private let vpnButton = HeaderIconButton()
+    private let exitButton = HeaderIconButton()
+
+    private var vpnStatus: VpnStatus = .off
+    private var updateState: UpdateState = .idle
+    private var launchOn: Bool = false
+
     private let onToggleVpn: () -> Void
+    private let onUpdate: () -> Void
+    private let onToggleLaunch: () -> Void
+    private let onClose: () -> Void
 
     init(contentWidth: CGFloat,
          vpnStatus: VpnStatus,
-         onClose: @escaping () -> Void,
-         onToggleVpn: @escaping () -> Void) {
-        self.onClose = onClose
+         updateState: UpdateState,
+         launchOn: Bool,
+         onToggleVpn: @escaping () -> Void,
+         onUpdate: @escaping () -> Void,
+         onToggleLaunch: @escaping () -> Void,
+         onClose: @escaping () -> Void) {
         self.onToggleVpn = onToggleVpn
+        self.onUpdate = onUpdate
+        self.onToggleLaunch = onToggleLaunch
+        self.onClose = onClose
+        self.vpnStatus = vpnStatus
+        self.updateState = updateState
+        self.launchOn = launchOn
+
         super.init(frame: NSRect(x: 0, y: 0,
                                  width: contentWidth + menuHeaderLeadingInset + menuHeaderTrailingInset,
                                  height: menuHeaderHeight))
         autoresizingMask = [.width]
 
-        // 标题：与系统菜单同字号（13pt），略加粗
-        titleLabel.font = menuHeaderFont
-        titleLabel.textColor = .labelColor
-        titleLabel.lineBreakMode = .byTruncatingTail
-        addSubview(titleLabel)
+        for btn in [vpnButton, updateButton, launchButton, exitButton] {
+            btn.target = btn
+            btn.action = #selector(HeaderIconButton.tapped)
+            addSubview(btn)
+        }
+        vpnButton.iconKind = .vpn
+        vpnButton.onClick = { [weak self] in self?.onToggleVpn() }
 
-        // VPN 开关胶囊：点击切换开/关
-        vpnSwitch.status = vpnStatus
-        vpnSwitch.onClick = { [weak self] in self?.onToggleVpn() }
-        addSubview(vpnSwitch)
+        updateButton.iconKind = .update
+        updateButton.onClick = { [weak self] in self?.onUpdate() }
 
-        // 退出按钮：文字「退出」+ 胶囊外框，灰色字体，悬停高亮
-        closeButton.target = self
-        closeButton.action = #selector(closeTapped)
-        closeButton.toolTip = "退出 NetSpeed"
-        addSubview(closeButton)
+        launchButton.iconKind = .launch
+        launchButton.onClick = { [weak self] in self?.onToggleLaunch() }
+
+        exitButton.iconKind = .exit
+        exitButton.tooltipText = "退出 NetSpeed"
+        exitButton.onClick = { [weak self] in self?.closeTapped() }
+
+        refreshAllStates()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
 
+    func refreshAllStates() {
+        vpnButton.dotStyle = vpnStatus.dotHeaderStyle
+        vpnButton.tooltipText = vpnStatus.switchToolTip
+
+        launchButton.dotStyle = launchOn ? .green : .gray
+        launchButton.tooltipText = launchOn ? "登录启动已打开" : "登录启动未打开"
+
+        if updateState.dotColor != nil {
+            updateButton.dotStyle = .green
+        } else {
+            updateButton.dotStyle = .none
+        }
+        updateButton.tooltipText = updateState.toolTip
+
+        updateButton.needsDisplay = true
+        vpnButton.needsDisplay = true
+        launchButton.needsDisplay = true
+        if activeTooltipButton != nil { refreshTooltipContent() }
+    }
+
+    func updateStates(vpn: VpnStatus, update: UpdateState, launch: Bool) {
+        let changed = (vpnStatus != vpn) || (updateState.toolTip != update.toolTip) || (launch != launchOn)
+        vpnStatus = vpn
+        updateState = update
+        launchOn = launch
+        if changed { refreshAllStates() }
+    }
+
     override func layout() {
         super.layout()
         let h = bounds.height
-        let buttonH: CGFloat = menuHeaderVpnPillHeight
-        let buttonW: CGFloat = menuHeaderPillWidth
-        let gapLogoTitle = menuHeaderLogoTitleGap
+        let btnSize = menuHeaderIconBtnSize
+        // 按钮严格垂直居中
+        let btnY = (h - btnSize) / 2
+        let rightEdge = bounds.width - menuHeaderTrailingInset
 
-        // 右侧两枚胶囊：退出按钮在最右，VPN 开关在它左侧
-        let pillSize = VpnSwitchButton.pillSize()
-        let buttonX = bounds.width - menuHeaderTrailingInset - buttonW
-        closeButton.frame = NSRect(x: buttonX,
-                                   y: (h - buttonH) / 2,
-                                   width: buttonW, height: buttonH)
-        vpnSwitch.frame = NSRect(x: buttonX - menuHeaderPillGap - pillSize.width,
-                                 y: (h - pillSize.height) / 2,
-                                 width: pillSize.width, height: pillSize.height)
+        var x = rightEdge - btnSize
+        exitButton.frame = NSRect(x: x, y: btnY, width: btnSize, height: btnSize)
+        x -= menuHeaderIconBtnGap + btnSize
+        updateButton.frame = NSRect(x: x, y: btnY, width: btnSize, height: btnSize)
+        x -= menuHeaderIconBtnGap + btnSize
+        launchButton.frame = NSRect(x: x, y: btnY, width: btnSize, height: btnSize)
+        x -= menuHeaderIconBtnGap + btnSize
+        vpnButton.frame = NSRect(x: x, y: btnY, width: btnSize, height: btnSize)
 
-        // logo 与标题整体靠左：logo 紧贴菜单左内边距（menuHeaderLeadingInset = 0）
-        let titleX = menuHeaderLeadingInset + menuLogoSize + gapLogoTitle
-        let titleH: CGFloat = 17
-        // 标题标签只占文字本身的宽度，不延伸到右侧按钮区
-        let titleW = (titleLabel.stringValue as NSString)
-            .size(withAttributes: [.font: menuHeaderFont]).width
-        // NSTextField 的 cell 自带约 2pt 内边距，宽度要多给一点，否则文字会被截断成「NetSpe…」
-        titleLabel.frame = NSRect(x: titleX,
-                                  y: (h - titleH) / 2,
-                                  width: min(ceil(titleW) + 5, max(0, closeButton.frame.minX - 8 - titleX)),
-                                  height: titleH)
+        // 左侧 logo 与文字位置在 draw 中绘制以保证墨迹精确居中；保存布局缓存供 draw 使用
+        layoutTitleRect = NSRect(x: menuHeaderLeadingInset + menuLogoSize + menuHeaderLogoTitleGap,
+                                 y: 0,
+                                 width: max(0, vpnButton.frame.minX - 8 - (menuHeaderLeadingInset + menuLogoSize + menuHeaderLogoTitleGap)),
+                                 height: h)
     }
 
-    /// logo 画在标题左侧（自己绘制，避免 NSImageView 对 SVG 的处理差异）。
+    private var layoutTitleRect: NSRect = .zero
+
     override func draw(_ dirtyRect: NSRect) {
-        guard let logo = menuLogoImage else { return }
-        let logoRect = NSRect(x: menuHeaderLeadingInset,
-                              y: (bounds.height - menuLogoSize) / 2,
-                              width: menuLogoSize, height: menuLogoSize)
-        // 模板图只有画在系统控件里才会被自动着色，直接 draw 会保留 SVG 原本的白色，
-        // 浅色外观下就看不见了。这里按绘制时的外观把它染成 labelColor。
-        Self.tintedTemplate(logo, color: .labelColor)
-            .draw(in: logoRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        super.draw(dirtyRect)
+        let h = bounds.height
+        // Logo 精确居中
+        if let logo = menuLogoImage {
+            let logoRect = NSRect(x: menuHeaderLeadingInset,
+                                  y: (h - menuLogoSize) / 2,
+                                  width: menuLogoSize, height: menuLogoSize)
+            Self.tintedTemplate(logo, color: .labelColor).draw(in: logoRect)
+        }
+
+        // 软件名：按大写字母墨迹高度 capHeight 上下居中（基线下沉补偿渲染原点差）
+        let attr: [NSAttributedString.Key: Any] = [
+            .font: menuHeaderFont,
+            .foregroundColor: NSColor.labelColor,
+        ]
+        let capH = menuHeaderFont.capHeight
+        let baselineY = (h - capH) / 2 - 2.5
+        ("NetSpeed" as NSString).draw(at: NSPoint(x: layoutTitleRect.origin.x, y: baselineY), withAttributes: attr)
     }
 
-    func updateVpnStatus(_ status: VpnStatus) {
-        if vpnSwitch.status != status { vpnSwitch.status = status }
-    }
-
-    /// 把单色图染成指定颜色。logo 是单色形状，所以不需要单独的深色资源。
-    /// 用 drawingHandler 而不是 lockFocus：handler 在实际绘制时才执行，
-    /// `labelColor` 会按当时的绘制外观解析，浅色/深色自动跟随，也不用缓存。
     private static func tintedTemplate(_ image: NSImage, color: NSColor) -> NSImage {
         let size = image.size
         return NSImage(size: size, flipped: false) { rect in
@@ -544,68 +1239,181 @@ final class MenuHeaderView: NSView {
         }
     }
 
-    @objc private func closeTapped() {
-        // 菜单处于 tracking 模式，直接 terminate 可能被吞；先结束菜单跟踪再退出。
+    private func closeTapped() {
         enclosingMenuItem?.menu?.cancelTracking()
         onClose()
     }
-}
 
-/// 「退出」胶囊按钮：自绘圆角边框与悬停底色。
-/// 不用 NSButton 的 bezel——无边框样式会把 layer 的底色/描边一并吃掉，且高亮行为不可控。
-final class ExitPillButton: NSButton {
-    private var hovered = false
-    private var pressed = false
+    // MARK: 菜单内悬停追踪与原生风格提示气泡（NSMenu 追踪循环会拦截系统 toolTip，这里主动追踪）
 
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        isBordered = false
-        title = ""
-        wantsLayer = true
+    private var hoverTimer: Timer?
+    private var activeTooltipButton: HeaderIconButton?
+    private var tooltipPanel: NSPanel?
+    private var tooltipLabel: NSTextField?
+    private var tooltipEffectView: NSVisualEffectView?
+    private var pendingTooltipItem: DispatchWorkItem?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        // 菜单窗口由系统复用（关闭时仅隐藏而不移除 view），定时器改由 menuWillOpen / menuDidClose 精确控制
+        if window == nil { stopHoverTracking() }
     }
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
+    deinit { stopHoverTracking() }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        for area in trackingAreas { removeTrackingArea(area) }
-        addTrackingArea(NSTrackingArea(rect: bounds,
-                                       options: [.mouseEnteredAndExited, .activeAlways],
-                                       owner: self, userInfo: nil))
+    func startHoverTracking() {
+        hoverTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.06, repeats: true) { [weak self] _ in
+            self?.pollHover()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        hoverTimer = timer
     }
 
-    override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
-    override func mouseExited(with event: NSEvent) { hovered = false; pressed = false; needsDisplay = true }
-    override func mouseDown(with event: NSEvent) {
-        pressed = true; needsDisplay = true
-        super.mouseDown(with: event)          // 交给 NSButton 处理点击与 action
-        pressed = false; needsDisplay = true
+    func stopHoverTracking() {
+        hoverTimer?.invalidate()
+        hoverTimer = nil
+        pendingTooltipItem?.cancel()
+        pendingTooltipItem = nil
+        tooltipPanel?.orderOut(nil)
+        activeTooltipButton = nil
+        for btn in [vpnButton, updateButton, launchButton, exitButton] { btn.setHovered(false) }
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let radius = bounds.height / 2
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
-                                xRadius: radius, yRadius: radius)
-        if hovered {
-            NSColor.controlAccentColor.withAlphaComponent(pressed ? 0.75 : 1.0).setFill()
-            path.fill()
+    private func buttonScreenRect(_ btn: HeaderIconButton) -> NSRect? {
+        guard let win = btn.window else { return nil }
+        let p1 = btn.convert(NSPoint(x: 0, y: 0), to: nil)
+        let p2 = btn.convert(NSPoint(x: btn.bounds.width, y: btn.bounds.height), to: nil)
+        let r1 = win.convertToScreen(NSRect(x: p1.x, y: p1.y, width: 0, height: 0))
+        let r2 = win.convertToScreen(NSRect(x: p2.x, y: p2.y, width: 0, height: 0))
+        return NSRect(x: min(r1.origin.x, r2.origin.x), y: min(r1.origin.y, r2.origin.y),
+                      width: abs(r2.origin.x - r1.origin.x), height: abs(r2.origin.y - r1.origin.y))
+    }
+
+    private func pollHover() {
+        if CommandLine.arguments.contains("--demo-hover") {
+            if activeTooltipButton !== updateButton {
+                activeTooltipButton = updateButton
+                updateButton.setHovered(true)
+                showTooltip(for: updateButton)
+            }
+            return
+        }
+        let mouse = NSEvent.mouseLocation
+        // 快速路径：鼠标不在菜单窗口内且当前无提示气泡时直接跳过，零逐按钮换算开销
+        if let win = window {
+            let winScreen = win.convertToScreen(win.frame)
+            if !winScreen.insetBy(dx: -40, dy: -40).contains(mouse) && tooltipPanel?.isVisible != true {
+                if activeTooltipButton != nil {
+                    activeTooltipButton = nil
+                    pendingTooltipItem?.cancel()
+                    pendingTooltipItem = nil
+                    tooltipPanel?.orderOut(nil)
+                }
+                for btn in [vpnButton, updateButton, launchButton, exitButton] { btn.setHovered(false) }
+                return
+            }
+        }
+        let buttons = [vpnButton, updateButton, launchButton, exitButton]
+        var found: HeaderIconButton?
+        for btn in buttons {
+            let inBtn = buttonScreenRect(btn).map { $0.insetBy(dx: -1, dy: -1).contains(mouse) } ?? false
+            btn.setHovered(inBtn)
+            if inBtn { found = btn }
+        }
+        guard found !== activeTooltipButton else { return }
+        activeTooltipButton = found
+        pendingTooltipItem?.cancel()
+        pendingTooltipItem = nil
+        tooltipPanel?.orderOut(nil)
+
+        guard let btn = found, !btn.tooltipText.isEmpty else { return }
+        let item = DispatchWorkItem { [weak self] in self?.showTooltip(for: btn) }
+        pendingTooltipItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
+    }
+
+    private func refreshTooltipContent() {
+        guard let btn = activeTooltipButton else { return }
+        showTooltip(for: btn)
+    }
+
+    private func showTooltip(for btn: HeaderIconButton) {
+        guard btn.window != nil, activeTooltipButton === btn else { return }
+        let text = btn.tooltipText
+        let font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        let textSize = (text as NSString).size(withAttributes: [.font: font])
+        let padH: CGFloat = 10, padV: CGFloat = 5
+        let panelSize = NSSize(width: ceil(textSize.width) + padH * 2 + 6,
+                               height: ceil(textSize.height) + padV * 2 + 4)
+
+        let panel: NSPanel
+        if let existing = tooltipPanel {
+            panel = existing
         } else {
-            NSColor.clear.setFill()
-            path.fill()
-            NSColor.separatorColor.setStroke()
-            path.lineWidth = 1
-            path.stroke()
+            panel = NSPanel(contentRect: NSRect(origin: .zero, size: panelSize),
+                            styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = true
+            panel.level = .popUpMenu
+            panel.ignoresMouseEvents = true
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+            let effect = NSVisualEffectView(frame: NSRect(origin: .zero, size: panelSize))
+            effect.material = .toolTip
+            effect.blendingMode = .behindWindow
+            effect.state = .active
+            effect.wantsLayer = true
+            effect.layer?.cornerRadius = 6
+            effect.layer?.masksToBounds = true
+            effect.autoresizingMask = [.width, .height]
+
+            let label = NSTextField(labelWithString: text)
+            label.font = font
+            label.textColor = .labelColor
+            label.alignment = .center
+            label.lineBreakMode = .byClipping
+            label.maximumNumberOfLines = 1
+            effect.addSubview(label)
+            label.frame = NSRect(x: padH, y: padV, width: textSize.width, height: panelSize.height - padV * 2)
+            label.autoresizingMask = [.width]
+
+            panel.contentView = effect
+            tooltipPanel = panel
+            tooltipLabel = label
+            tooltipEffectView = effect
         }
 
-        let text = "退出" as NSString
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: menuHeaderPillFont,
-            .foregroundColor: hovered ? NSColor.white : NSColor.secondaryLabelColor,
-        ]
-        let size = text.size(withAttributes: attrs)
-        text.draw(at: NSPoint(x: (bounds.width - size.width) / 2,
-                              y: (bounds.height - size.height) / 2),
-                  withAttributes: attrs)
+        panel.setContentSize(panelSize)
+        tooltipLabel?.stringValue = text
+        tooltipLabel?.sizeToFit()
+        if let label = tooltipLabel {
+            label.frame = NSRect(x: padH, y: (panelSize.height - label.frame.height) / 2,
+                                 width: label.frame.width, height: label.frame.height)
+            label.frame.size.width = panelSize.width - padH * 2
+        }
+
+        if let btnRect = buttonScreenRect(btn) {
+            let screen = (NSScreen.screens.first { $0.frame.intersects(btnRect) } ?? NSScreen.main)?.visibleFrame
+            var x = btnRect.midX - panelSize.width / 2
+            if let screen {
+                x = min(max(x, screen.minX + 4), screen.maxX - panelSize.width - 4)
+            }
+            panel.setFrameOrigin(NSPoint(x: x, y: btnRect.minY - panelSize.height - 5))
+        }
+        panel.orderFront(nil)
+    }
+}
+
+private extension VpnStatus {
+    var dotHeaderStyle: HeaderIconButton.DotStyle {
+        switch self {
+        case .running: return .green
+        case .failed: return .red
+        case .off: return .gray
+        }
     }
 }
 
@@ -1036,6 +1844,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isProbingVpn = false
     private var isTogglingVpn = false
     private var vpnPollCounter = 0
+    private var launchOnEnabled: Bool = LaunchAtLogin.isEnabled
+    private var updateState: UpdateState = .idle
     // 进程名列宽：菜单【打开瞬间】按当时最宽进程名测一次并钉住，打开期间所有重填沿用它，
     // 之后 Top10 数据再怎么变，菜单宽度都恒定（速度列本就按最坏情况恒定预留）。
     private var pinnedNameW: CGFloat = 0
@@ -1048,6 +1858,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 让图标两侧贴近（配合 horizontalPad=0 后剩余空间来自此边距）。
         render(up: "0KB/s", down: "0KB/s")
         setupMenu()   // 菜单只创建一次；打开期间由数据更新直接重填，与状态栏同步刷新
+
+        // 手动更新按钮状态回调：更新按钮外观与提示，并触发打开菜单原地刷新
+        UpdateManager.shared.onStateChange = { [weak self] newState in
+            guard let self else { return }
+            self.updateState = newState
+            if let menu = self.statusItem.menu,
+               menu.items.first?.view is MenuHeaderView {
+                self.refillOpenMenu(force: true)
+            }
+        }
 
         lastSample = currentBytes()
         refresh()   // 立即跑第一轮：状态栏 + 进程快照基线
@@ -1102,6 +1922,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         isMenuOpen = true
+        launchOnEnabled = LaunchAtLogin.isEnabled
+        (menu.items.first?.view as? MenuHeaderView)?.startHoverTracking()
         if menuActivityToken == nil {
             menuActivityToken = ProcessInfo.processInfo.beginActivity(
                 options: .userInitiatedAllowingIdleSystemSleep, reason: "NetSpeed 菜单实时刷新")
@@ -1115,6 +1937,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuDidClose(_ menu: NSMenu) {
         isMenuOpen = false
+        (menu.items.first?.view as? MenuHeaderView)?.stopHoverTracking()
         if let token = menuActivityToken {
             ProcessInfo.processInfo.endActivity(token)
             menuActivityToken = nil
@@ -1127,21 +1950,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .joined(separator: "\n")
             + "\nPWR|\(formatWatts(systemPowerW))|\(formatWatts(adapterPowerW))|\(formatWatts(batteryPowerW))"
             + "\nVPN|\(vpnStatus.rawValue)"
+            + "\nUPD|\(updateState.toolTip)"
+            + "\nLAUNCH|\(launchOnEnabled)"
     }
 
     /// 菜单打开中 → 直接重填当前打开的菜单，Top10 与状态栏同步实时刷新。
     /// 内容签名没变化时跳过，避免空闲时每 2 秒无意义重绘（高亮/闪烁）。
-    private func refillOpenMenu() {
-        guard isMenuOpen, let menu = statusItem.menu else { return }
+    private func refillOpenMenu(force: Bool = false) {
+        guard let menu = statusItem.menu else { return }
+        guard isMenuOpen || force else { return }
         let signature = currentMenuSignature()
-        guard signature != lastMenuSignature else { return }
+        guard force || signature != lastMenuSignature else { return }
         lastMenuSignature = signature
 
         // 进程行数未变时原地更新文字，避免每 2 秒销毁并重建全部 15 个菜单项、
         // 重新分配 NSMenuItem / NSView / NSAttributedString。行数变化才走全量重填。
         let expectedCount = 3 + topProcesses.count + 3
         if menu.items.count == expectedCount, let header = menu.items.first?.view as? MenuHeaderView {
-            header.updateVpnStatus(vpnStatus)
+            header.updateStates(vpn: vpnStatus, update: updateState, launch: launchOnEnabled)
             for (index, p) in topProcesses.enumerated() {
                 menu.items[2 + index].attributedTitle = Self.rowTitle(
                     p.name,
@@ -1194,8 +2020,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         func headerItem(width: CGFloat) -> NSMenuItem {
             let view = MenuHeaderView(contentWidth: width,
                                       vpnStatus: vpnStatus,
-                                      onClose: { NSApp.terminate(nil) },
-                                      onToggleVpn: { [weak self] in self?.toggleVpn() })
+                                      updateState: updateState,
+                                      launchOn: launchOnEnabled,
+                                      onToggleVpn: { [weak self] in self?.toggleVpn() },
+                                      onUpdate: { UpdateManager.shared.handleClick() },
+                                      onToggleLaunch: { [weak self] in self?.toggleLaunchAtLogin() },
+                                      onClose: { NSApp.terminate(nil) })
             let it = NSMenuItem()
             it.view = view
             it.isEnabled = false
@@ -1330,6 +2160,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.isTogglingVpn = false
                 self.probeVpn(checkExternal: self.isMenuOpen)   // 立即重探一次，圆点马上反映新状态
             }
+        }
+    }
+
+    private func toggleLaunchAtLogin() {
+        let res = LaunchAtLogin.toggle()
+        launchOnEnabled = LaunchAtLogin.isEnabled
+        refillOpenMenu(force: true)
+        if res.needsApproval {
+            // 首次开启被 macOS 拦截为「待批准」时，打开系统登录项设置方便用户一键允许
+            LaunchAtLogin.openLoginItemsSettings()
         }
     }
 
@@ -1493,11 +2333,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func showMenuForScreenshot() {
         guard let menu = statusItem.menu, let button = statusItem.button else { return }
         menuNeedsUpdate(menu)
+        menuWillOpen(menu)
         isMenuOpen = true
-        // 与真实点击一致：从按钮下沿向下弹出（按钮坐标系 y 向上，故取负值）
-        menu.popUp(positioning: nil,
-                   at: NSPoint(x: 0, y: -4),
-                   in: button)
+        launchOnEnabled = CommandLine.arguments.contains("--demo-launch-on") || launchOnEnabled
+        if CommandLine.arguments.contains("--demo-vpn-off") { vpnStatus = .off }
+        else if CommandLine.arguments.contains("--demo-vpn-err") { vpnStatus = .failed }
+        // positioning: nil 时 at 为菜单左下角（屏幕坐标），将菜单顶部对齐状态栏按钮底部
+        if let win = button.window {
+            let btnScreen = win.convertToScreen(button.convert(button.bounds, to: nil))
+            menu.popUp(positioning: nil,
+                       at: NSPoint(x: btnScreen.minX - menu.size.width + btnScreen.width, y: btnScreen.minY - menu.size.height - 2),
+                       in: nil)
+        }
     }
 
     /// "python3.11.1727" → "python3.11"（去最后的 .pid）；同进程多连接 nettop 已按 pid 聚合
@@ -1542,6 +2389,19 @@ app.setActivationPolicy(.accessory)   // 不出现在 Dock，纯状态栏应用
 // 调试模式：--show-menu 直接弹出真实菜单并保持打开，供截图核对系统实际渲染效果。
 if CommandLine.arguments.contains("--show-menu") {
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+        if let demoIdx = CommandLine.arguments.firstIndex(of: "--demo-states"),
+           demoIdx + 1 < CommandLine.arguments.count {
+            switch CommandLine.arguments[demoIdx + 1] {
+            case "available":
+                UpdateManager.shared.debugSetState(.available(version: "9.9.9",
+                    zipURL: URL(string: "https://example.com/NetSpeed-9.9.9.zip")!, sha256: nil))
+            case "ready":
+                UpdateManager.shared.debugSetState(.readyToInstall(version: "9.9.9", appBundle: URL(fileURLWithPath: "/tmp/NetSpeed.app")))
+            case "error":
+                UpdateManager.shared.debugSetState(.failed(message: "网络连接失败"))
+            default: break
+            }
+        }
         delegate.showMenuForScreenshot()
     }
 }
